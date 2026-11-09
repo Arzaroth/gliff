@@ -34,7 +34,7 @@ pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_CLIENT_REPEAT];
+pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_CLIENT_REPEAT, FEATURE_LOCK];
 
 /// The client sends `ClientMsg::Locks`.
 pub const FEATURE_LOCK_STATE: &str = "lock-state";
@@ -44,6 +44,10 @@ pub const FEATURE_LOCK_STATE: &str = "lock-state";
 /// repeats, and the client forwards local auto-repeat presses as
 /// `ClientMsg::Key { pressed: true }` for an already-held keycode.
 pub const FEATURE_CLIENT_REPEAT: &str = "client-repeat";
+
+/// Locking the remote's screen: `ClientMsg::LockScreen` locks it now, and
+/// `LockOnDisconnect` has the server lock it when the connection ends.
+pub const FEATURE_LOCK: &str = "lock";
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
@@ -325,6 +329,17 @@ pub enum ClientMsg {
         caps: bool,
         #[n(1)]
         num: bool,
+    },
+    /// Lock the remote's screen now. Sent only to a server that listed
+    /// [`FEATURE_LOCK`].
+    #[n(23)]
+    LockScreen,
+    /// Lock the remote's screen when this connection ends, or not; off
+    /// until the client says otherwise.
+    #[n(24)]
+    LockOnDisconnect {
+        #[n(0)]
+        enabled: bool,
     },
 }
 
@@ -759,6 +774,8 @@ mod tests {
                 "820682182a1903e8",
             ),
             (ClientMsg::RequestKeyframe, "820780"),
+            (ClientMsg::LockScreen, "821780"),
+            (ClientMsg::LockOnDisconnect { enabled: true }, "82181881f5"),
         ];
         for (msg, bytes) in client {
             assert_eq!(hex(&minicbor::to_vec(&msg).unwrap()), bytes, "{msg:?}");

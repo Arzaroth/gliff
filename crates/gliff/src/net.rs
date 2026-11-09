@@ -77,6 +77,8 @@ pub enum Status {
         /// The server serves a dedicated headless output whose frames carry
         /// the compositor-drawn cursor.
         headless: bool,
+        /// The pixel size of the screen the server shows, when it said.
+        screen: Option<(u32, u32)>,
     },
     Stats {
         fps: f32,
@@ -533,12 +535,14 @@ where
     let mut headless = false;
     let mut server_locks = false;
     let mut server_client_repeat = false;
+    let mut screen = None;
     let (mut cfg, pipeline) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
                 version,
                 features,
                 session,
+                outputs,
                 ..
             } => {
                 if version != PROTOCOL_VERSION {
@@ -550,6 +554,10 @@ where
                 server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
                 server_client_repeat = features.iter().any(|f| f == FEATURE_CLIENT_REPEAT);
                 headless = session.headless;
+                screen = outputs
+                    .iter()
+                    .find(|o| o.name == session.output)
+                    .map(|o| (o.width, o.height));
                 got_ack = true;
             }
             ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,
@@ -585,6 +593,7 @@ where
         view_height: cfg.view.1,
         fps_cap: cfg.fps_cap,
         headless,
+        screen,
     });
     let decode_on = match (&decoder, &gpu) {
         (VideoDecoder::Gpu(_), Some(g)) => g.name.as_str(),
@@ -944,6 +953,7 @@ where
                     view_height,
                     fps_cap,
                     headless,
+                    screen,
                 });
             }
             ServerMsg::CursorShape {

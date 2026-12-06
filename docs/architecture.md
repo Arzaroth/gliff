@@ -251,10 +251,10 @@ Every crate with `unsafe` documents the safety requirements at each block.
   (`device[name]:enabled`, or `hl.device` on a Lua config), and refuses
   privacy mode if it cannot; the virtual keyboard and pointer that carry
   the session's input, and an input method's, stay on. It checks the
-  devices every second, so one plugged in meanwhile goes off too. Each
-  device is written to a record in `$XDG_RUNTIME_DIR/gliff` before it goes
-  off, and a lock on that record keeps privacy mode to one session per
-  desktop. Devices do not go away with a connection, so a guard started
+  devices every second, so one plugged in meanwhile goes off too, and one
+  that would not go off is tried again. Each device is appended to a
+  record in `$XDG_RUNTIME_DIR/gliff` before it goes off, and a lock on that
+  record keeps privacy mode to one session per desktop. Devices do not go away with a connection, so a guard started
   with privacy mode, the server binary run with a hidden
   `--restore-input-after PID` and in a process group of its own, waits for
   the server to end and turns the recorded devices back on if it died

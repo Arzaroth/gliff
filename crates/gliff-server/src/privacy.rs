@@ -6,7 +6,7 @@
 //! the server dies. The remote's own keyboards and pointers are off for as
 //! long, so whoever sits there cannot type into or click the session.
 
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -136,21 +136,26 @@ struct InputBlock {
 }
 
 struct Off {
+    /// Opened for appending, so a write cut short loses no earlier device.
     record: std::fs::File,
-    devices: Vec<String>,
+    /// Every device in the record: the ones to turn back on.
+    recorded: Vec<String>,
+    /// The devices actually off; the others are tried again.
+    off: Vec<String>,
 }
 
 impl Off {
     /// Recorded before it goes off, so the guard never misses a device.
-    fn turn_off(&mut self, instance: &hypr_ipc::Instance, device: String) -> Result<()> {
-        self.devices.push(device);
-        self.record.set_len(0)?;
-        self.record.rewind()?;
-        self.record.write_all(self.devices.join("\n").as_bytes())?;
-        let device = self.devices.last().map(String::as_str).unwrap_or_default();
+    fn turn_off(&mut self, instance: &hypr_ipc::Instance, device: &str) -> Result<()> {
+        if !self.recorded.iter().any(|d| d == device) {
+            self.record.write_all(format!("{device}\n").as_bytes())?;
+            self.recorded.push(device.to_string());
+        }
         instance
             .set_device_enabled(device, false)
-            .with_context(|| format!("turn {device} off"))
+            .with_context(|| format!("turn {device} off"))?;
+        self.off.push(device.to_string());
+        Ok(())
     }
 }
 
@@ -163,7 +168,7 @@ impl InputBlock {
             .create(true)
             .truncate(false)
             .read(true)
-            .write(true)
+            .append(true)
             .open(&path)
             .context("open the privacy record")?;
         if rustix::fs::flock(
@@ -193,14 +198,15 @@ impl InputBlock {
             instance,
             off: Arc::new(Mutex::new(Off {
                 record,
-                devices: Vec::new(),
+                recorded: Vec::new(),
+                off: Vec::new(),
             })),
             stop: None,
             watcher: None,
             guard,
         };
         block.turn_off_new()?;
-        tracing::info!(devices = ?block.off.lock().unwrap().devices, "local input off");
+        tracing::info!(devices = ?block.off.lock().unwrap().off, "local input off");
         let (stop, stopped) = std::sync::mpsc::channel();
         let instance = block.instance.clone();
         let off = block.off.clone();
@@ -226,17 +232,21 @@ impl InputBlock {
     }
 }
 
-/// Turn off every physical device not off yet.
+/// Turn off every physical device not off yet, and report the first that
+/// would not go off.
 fn turn_off_new(instance: &hypr_ipc::Instance, off: &Mutex<Off>) -> Result<()> {
     let devices = instance.input_devices()?;
     let mut off = off.lock().unwrap();
-    for device in devices.into_iter().filter(|d| is_physical(d)) {
-        if !off.devices.contains(&device) {
+    let mut failed = Ok(());
+    for device in devices.iter().filter(|d| is_physical(d)) {
+        if !off.off.contains(device) {
             tracing::info!(device, "local input off");
-            off.turn_off(instance, device)?;
+            if let Err(e) = off.turn_off(instance, device) {
+                failed = failed.and(Err(e));
+            }
         }
     }
-    Ok(())
+    failed
 }
 
 impl Drop for InputBlock {
@@ -245,7 +255,7 @@ impl Drop for InputBlock {
         if let Some(watcher) = self.watcher.take() {
             let _ = watcher.join();
         }
-        enable(&self.instance, &self.off.lock().unwrap().devices);
+        enable(&self.instance, &self.off.lock().unwrap().recorded);
         let _ = self.guard.kill();
         let _ = self.guard.wait();
     }

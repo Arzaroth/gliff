@@ -8,7 +8,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use bytes::Bytes;
@@ -63,11 +62,6 @@ enum Incoming {
     },
     Stopped,
     Error(String),
-}
-
-fn ended_by(signal: &str) -> ControlFlow<()> {
-    tracing::info!(signal, "ending the session");
-    ControlFlow::Break(())
 }
 
 fn now_ms() -> u64 {
@@ -268,43 +262,17 @@ where
         base_chroma: chroma,
         sent_fps_cap: start_fps,
         cursor_shape_id: 0,
+        lock_on_end: false,
+        last_heard: Instant::now(),
     };
 
-    let lock_supported = session
-        .caps
-        .features
-        .iter()
-        .any(|feature| feature == gliff_proto::FEATURE_LOCK);
-    let mut lock_on_end = crate::lock::LockOnEnd::new(session.instance.clone());
-    let mut hangup = signal(SignalKind::hangup())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut last_heard = Instant::now();
     let mut liveness = tokio::time::interval(LIVENESS_PING);
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let flow = tokio::select! {
             msg = msg_rx.recv() => match msg {
-                Some(Inbound::Msg(ClientMsg::LockScreen)) => {
-                    last_heard = Instant::now();
-                    if lock_supported {
-                        let instance = session.instance.clone();
-                        tokio::task::spawn_blocking(move || crate::lock::lock(&instance));
-                    }
-                    ControlFlow::Continue(())
-                }
-                Some(Inbound::Msg(ClientMsg::LockOnDisconnect { enabled })) => {
-                    last_heard = Instant::now();
-                    lock_on_end.armed = enabled && lock_supported;
-                    tracing::info!(enabled = lock_on_end.armed, "lock on disconnect");
-                    ControlFlow::Continue(())
-                }
-                Some(Inbound::Msg(msg)) => {
-                    last_heard = Instant::now();
-                    session.on_client_msg(msg).await?
-                }
+                Some(Inbound::Msg(msg)) => session.on_client_msg(msg).await?,
                 Some(Inbound::Clipboard(msg, payload)) => {
-                    last_heard = Instant::now();
                     // A host copy already queued counts before a client offer that crossed it.
                     while let Ok(ev) = clip_ev_rx.try_recv() {
                         clipboard.on_compositor_event(ev);
@@ -332,8 +300,8 @@ where
                 }
                 ControlFlow::Continue(())
             }
-            _ = liveness.tick(), if lock_on_end.armed => {
-                if last_heard.elapsed() > LIVENESS_TIMEOUT {
+            _ = liveness.tick(), if session.lock_on_end => {
+                if session.last_heard.elapsed() > LIVENESS_TIMEOUT {
                     tracing::info!("client stopped answering; ending the session");
                     ControlFlow::Break(())
                 } else {
@@ -341,9 +309,6 @@ where
                     ControlFlow::Continue(())
                 }
             }
-            _ = hangup.recv() => ended_by("SIGHUP"),
-            _ = terminate.recv() => ended_by("SIGTERM"),
-            _ = interrupt.recv() => ended_by("SIGINT"),
             ev = cap_rx.recv() => session.on_capture(ev)?,
             report = write_reports.recv() => {
                 let elapsed = report.context("writer task ended")??;
@@ -544,6 +509,11 @@ struct Session {
     /// still reaches the client.
     sent_fps_cap: u32,
     cursor_shape_id: u32,
+    /// Lock the screen when the session ends, however it ends.
+    lock_on_end: bool,
+    /// When the client last sent anything, so one that vanished without
+    /// closing the connection still ends an armed session.
+    last_heard: Instant,
 }
 
 /// The session-wide fps ceiling; ladder levels cap below it.
@@ -567,6 +537,7 @@ const LIVENESS_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl Session {
     async fn on_client_msg(&mut self, msg: ClientMsg) -> Result<ControlFlow<()>> {
+        self.last_heard = Instant::now();
         match msg {
             ClientMsg::Bye => return Ok(ControlFlow::Break(())),
             ClientMsg::FrameAck { frame_id, .. } => {
@@ -681,7 +652,14 @@ impl Session {
                 self.inject(InputCmd::SetKeymap(keymap))
             }
             ClientMsg::Keymap { .. } => {}
-            ClientMsg::LockScreen | ClientMsg::LockOnDisconnect { .. } => {}
+            ClientMsg::LockScreen => {
+                let instance = self.instance.clone();
+                tokio::task::spawn_blocking(move || lock_screen(&instance));
+            }
+            ClientMsg::LockOnDisconnect { enabled } => {
+                tracing::info!(enabled, "lock on disconnect");
+                self.lock_on_end = enabled;
+            }
             ClientMsg::Locks { caps, num } => {
                 tracing::debug!(caps, num, "client locks");
                 self.inject(InputCmd::SetLocks { caps, num })
@@ -1602,6 +1580,21 @@ impl Drop for KeepAwake {
 impl Drop for Session {
     fn drop(&mut self) {
         self.inject(InputCmd::ReleaseAll);
+        if self.lock_on_end {
+            lock_screen(&self.instance);
+        }
+    }
+}
+
+/// Lock the screen from the compositor, so the lock runs in the graphical
+/// session's environment rather than ssh's: Omarchy locks through its shell,
+/// which does not answer logind, and other desktops through logind's Lock
+/// signal, which their idle daemon answers (hypridle runs its `lock_cmd`).
+fn lock_screen(instance: &hypr_ipc::Instance) {
+    const LOCK: &str = "if command -v omarchy-system-lock >/dev/null; then omarchy-system-lock; else loginctl lock-session auto; fi";
+    match instance.exec(LOCK) {
+        Ok(()) => tracing::info!("screen lock started"),
+        Err(e) => tracing::warn!(error = %e, "the compositor did not start the screen lock"),
     }
 }
 

@@ -101,11 +101,9 @@ without moving the pointer. `--release-hotkey` changes that key (`ctrl+alt+q`,
 `double-escape`, or `none`).
 
 **Screen lock.** The ⋮ session menu's *Lock remote screen* locks the shown
-machine now, and *Lock when disconnecting* locks every machine whose
-connection ends, however it ends (a client that goes silent counts after
-15 s), and is remembered. The remote shows its own lock screen: Omarchy's
-through `omarchy-system-lock`, other desktops through logind, whose Lock
-signal their idle daemon answers (hypridle's `lock_cmd`).
+machine now. *Lock when disconnecting*, off until you turn it on, locks every
+machine whose connection ends, including one whose client goes silent for
+15 s, and is remembered.
 
 **Clipboard.** Copy on one machine and paste on the other. A copy announces
 only its types, and the contents are sent when the other side asks for them,

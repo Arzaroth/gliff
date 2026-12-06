@@ -654,8 +654,8 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
         // GLIFF_SEND_LOCK=silent asks the same, then stops reading and
         // answering while holding the connection open.
         let send_lock = std::env::var("GLIFF_SEND_LOCK").ok().filter(|v| !v.is_empty());
-        if send_lock.is_some() && !features.iter().any(|f| f == gliff_proto::FEATURE_LOCK) {
-            bail!("GLIFF_SEND_LOCK is set but the server does not list the lock feature");
+        if send_lock.is_some() && !features.iter().any(|f| f == gliff_proto::FEATURE_SCREEN_LOCK) {
+            bail!("GLIFF_SEND_LOCK is set but the server does not list the screen-lock feature");
         }
         let recv_file = std::env::var("GLIFF_RECV_CLIP_FILE").ok();
         let recv_dir = std::env::var("GLIFF_RECV_CLIP_DIR").ok().map(PathBuf::from);

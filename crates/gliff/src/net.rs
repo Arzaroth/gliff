@@ -14,7 +14,7 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
-    ClipboardMsg, Codec, ServerMsg, VideoPipeline, FEATURE_LOCK, FEATURE_LOCK_STATE,
+    ClipboardMsg, Codec, ServerMsg, VideoPipeline, FEATURE_LOCK_STATE, FEATURE_SCREEN_LOCK,
     PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
@@ -513,7 +513,7 @@ where
                 tracing::debug!(?features, "server features");
                 server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
                 headless = session.headless;
-                lockable = features.iter().any(|f| f == FEATURE_LOCK);
+                lockable = features.iter().any(|f| f == FEATURE_SCREEN_LOCK);
                 got_ack = true;
             }
             ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,

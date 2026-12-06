@@ -16,7 +16,7 @@ use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
     ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_CLIENT_REPEAT,
-    FEATURE_LOCK, FEATURE_LOCK_STATE, PROTOCOL_VERSION,
+    FEATURE_LOCK_STATE, FEATURE_SCREEN_LOCK, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
@@ -553,7 +553,7 @@ where
                 server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
                 server_client_repeat = features.iter().any(|f| f == FEATURE_CLIENT_REPEAT);
                 headless = session.headless;
-                lockable = features.iter().any(|f| f == FEATURE_LOCK);
+                lockable = features.iter().any(|f| f == FEATURE_SCREEN_LOCK);
                 got_ack = true;
             }
             ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,

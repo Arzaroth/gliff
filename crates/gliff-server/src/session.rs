@@ -301,7 +301,7 @@ where
         .caps
         .features
         .iter()
-        .any(|feature| feature == gliff_proto::FEATURE_LOCK);
+        .any(|feature| feature == gliff_proto::FEATURE_SCREEN_LOCK);
     let mut lock_on_end = crate::lock::LockOnEnd::new(session.instance.clone());
     let mut hangup = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;

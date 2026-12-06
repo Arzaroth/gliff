@@ -273,6 +273,7 @@ where
             msg = msg_rx.recv() => match msg {
                 Some(Inbound::Msg(msg)) => session.on_client_msg(msg).await?,
                 Some(Inbound::Clipboard(msg, payload)) => {
+                    session.last_heard = Instant::now();
                     // A host copy already queued counts before a client offer that crossed it.
                     while let Ok(ev) = clip_ev_rx.try_recv() {
                         clipboard.on_compositor_event(ev);

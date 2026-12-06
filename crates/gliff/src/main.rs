@@ -1360,11 +1360,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     headless,
                     lockable,
                 } => {
-                    // Arming again on a later StreamConfig changes nothing.
                     s.lockable.set(lockable);
-                    if lockable && ui.lock_on_disconnect.get() {
-                        send_to(&s, ClientMsg::LockOnDisconnect { enabled: true });
-                    }
                     s.server_view.set((view_width, view_height));
                     s.fps_cap.set(fps_cap);
                     s.headless.set(headless);
@@ -1375,6 +1371,9 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     if !s.connected.replace(true) {
                         refresh_tabs(&ui);
                         send_locks(&ui, &s);
+                        if lockable && ui.lock_on_disconnect.get() {
+                            send_to(&s, ClientMsg::LockOnDisconnect { enabled: true });
+                        }
                         sync_capture(&ui);
                     }
                     set_status(&ui, &s, "");

@@ -622,6 +622,9 @@ where
                     }
                     cmd = input.recv() => match cmd {
                         Some(ToWorker::Send(ClientMsg::Locks { .. })) if !server_locks => continue,
+                        Some(ToWorker::Send(
+                            ClientMsg::LockScreen | ClientMsg::LockOnDisconnect { .. },
+                        )) if !lockable => continue,
                         Some(ToWorker::Send(m)) => m,
                         Some(ToWorker::Zoom(z)) => {
                             let _ = zoom_tx.send(z);

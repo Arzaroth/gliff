@@ -78,11 +78,11 @@ struct Cli {
     #[arg(long, value_parser = ["auto", "dmabuf", "shm"])]
     capture: Option<String>,
     /// Privacy mode's guard: wait for this server process to end, then turn
-    /// the `--device` inputs back on.
-    #[arg(long, hide = true, value_name = "PID")]
+    /// the inputs listed in `--record` back on.
+    #[arg(long, hide = true, value_name = "PID", requires = "record")]
     restore_input_after: Option<u32>,
     #[arg(long, hide = true, requires = "restore_input_after")]
-    device: Vec<String>,
+    record: Option<std::path::PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -94,7 +94,8 @@ fn main() -> Result<()> {
         .init();
 
     if let Some(pid) = cli.restore_input_after {
-        return privacy::restore_input_after(pid, cli.instance.as_deref(), &cli.device);
+        let record = cli.record.as_deref().unwrap_or(std::path::Path::new(""));
+        return privacy::restore_input_after(pid, cli.instance.as_deref(), record);
     }
     if cli.stdio {
         assert_stdout_is_free()?;

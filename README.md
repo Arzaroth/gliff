@@ -104,9 +104,10 @@ without moving the pointer. `--release-hotkey` changes that key (`ctrl+alt+q`,
 
 **Privacy mode.** On a private screen (`--headless`), the ⋮ session menu's
 *Privacy mode* covers every other screen of the remote machine in black,
-including one plugged in meanwhile, and turns its own keyboards, mice and
-touchpads off, so someone at it sees nothing of what you do and cannot type
-or click into it. Everything comes back when you turn it off or disconnect,
+including one plugged in meanwhile, and turns its keyboards, mice and
+touchpads off, including ones plugged in meanwhile, so someone at it sees
+nothing of what you do and cannot type or click into it. One session at a
+time can be in privacy mode on a machine. Everything comes back when you turn it off or disconnect,
 and if the server dies.
 
 **Clipboard.** Copy on one machine and paste on the other. A copy announces

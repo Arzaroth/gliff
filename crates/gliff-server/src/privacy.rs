@@ -6,7 +6,10 @@
 //! the server dies. The remote's own keyboards and pointers are off for as
 //! long, so whoever sits there cannot type into or click the session.
 
+use std::io::{Read, Seek, Write};
 use std::os::unix::process::CommandExt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use wayland_client::globals::GlobalListContents;
@@ -75,6 +78,7 @@ struct State {
 impl Privacy {
     /// Cover every output except `keep`, now and as outputs appear.
     pub fn start(target: &hypr_wl::Target, keep: &str) -> Result<Self> {
+        let input = InputBlock::start(target.instance()?).context("turn the local input off")?;
         let (conn, globals, mut queue) = hypr_wl::init::<State>(target)?;
         let qh = queue.handle();
         let mut state = State {
@@ -110,44 +114,76 @@ impl Privacy {
                     tracing::warn!(error = %e, "privacy covers lost the compositor");
                 }
             })?;
-        let input = target
-            .instance()
-            .map_err(anyhow::Error::from)
-            .and_then(InputBlock::start)
-            .map_err(
-                |e| tracing::warn!(error = %format!("{e:#}"), "cannot turn the local input off"),
-            )
-            .ok();
         Ok(Self {
             stop: Some(stop),
             thread: Some(thread),
-            input,
+            input: Some(input),
         })
     }
 }
 
-/// The physical input devices, turned off until drop. A guard process,
-/// detached from the server, turns them back on if the server dies first.
+/// The physical input devices, turned off until drop, including any plugged
+/// in meanwhile. One session per desktop holds them, through a lock on the
+/// record of what is off. A guard process, detached from the server, shares
+/// that lock and turns the recorded devices back on if the server dies
+/// first, so no other session takes them over before that.
 struct InputBlock {
     instance: hypr_ipc::Instance,
-    devices: Vec<String>,
+    off: Arc<Mutex<Off>>,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    watcher: Option<std::thread::JoinHandle<()>>,
     guard: std::process::Child,
+}
+
+struct Off {
+    record: std::fs::File,
+    devices: Vec<String>,
+}
+
+impl Off {
+    /// Recorded before it goes off, so the guard never misses a device.
+    fn turn_off(&mut self, instance: &hypr_ipc::Instance, device: String) -> Result<()> {
+        self.devices.push(device);
+        self.record.set_len(0)?;
+        self.record.rewind()?;
+        self.record.write_all(self.devices.join("\n").as_bytes())?;
+        let device = self.devices.last().map(String::as_str).unwrap_or_default();
+        instance
+            .set_device_enabled(device, false)
+            .with_context(|| format!("turn {device} off"))
+    }
 }
 
 impl InputBlock {
     fn start(instance: hypr_ipc::Instance) -> Result<Self> {
-        let devices: Vec<String> = instance
-            .input_devices()?
-            .into_iter()
-            .filter(|name| is_physical(name))
-            .collect();
+        let dir = hypr_ipc::runtime_dir()?.join("gliff");
+        std::fs::create_dir_all(&dir).context("create the privacy record's directory")?;
+        let path = dir.join(format!("{}-privacy", instance.signature));
+        let record = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .context("open the privacy record")?;
+        if rustix::fs::flock(
+            &record,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        )
+        .is_err()
+        {
+            anyhow::bail!("another session on this desktop is in privacy mode");
+        }
+        record.set_len(0)?;
+        // The guard's stdin shares the record's lock until the guard ends.
         let guard = std::process::Command::new(std::env::current_exe()?)
             .arg("--instance")
             .arg(&instance.signature)
             .arg("--restore-input-after")
             .arg(std::process::id().to_string())
-            .args(devices.iter().flat_map(|d| ["--device", d.as_str()]))
-            .stdin(std::process::Stdio::null())
+            .arg("--record")
+            .arg(&path)
+            .stdin(record.try_clone()?)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .process_group(0)
@@ -155,24 +191,61 @@ impl InputBlock {
             .context("start the input guard")?;
         let mut block = Self {
             instance,
-            devices: Vec::new(),
+            off: Arc::new(Mutex::new(Off {
+                record,
+                devices: Vec::new(),
+            })),
+            stop: None,
+            watcher: None,
             guard,
         };
-        for device in devices {
-            block
-                .instance
-                .set_device_enabled(&device, false)
-                .with_context(|| format!("turn {device} off"))?;
-            block.devices.push(device);
-        }
-        tracing::info!(devices = ?block.devices, "local input off");
+        block.turn_off_new()?;
+        tracing::info!(devices = ?block.off.lock().unwrap().devices, "local input off");
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let instance = block.instance.clone();
+        let off = block.off.clone();
+        block.stop = Some(stop);
+        block.watcher = Some(
+            std::thread::Builder::new()
+                .name("gliff-privacy-input".into())
+                .spawn(move || {
+                    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                        stopped.recv_timeout(Duration::from_secs(1))
+                    {
+                        if let Err(e) = turn_off_new(&instance, &off) {
+                            tracing::warn!(error = %format!("{e:#}"), "cannot turn a new input off");
+                        }
+                    }
+                })?,
+        );
         Ok(block)
     }
+
+    fn turn_off_new(&self) -> Result<()> {
+        turn_off_new(&self.instance, &self.off)
+    }
+}
+
+/// Turn off every physical device not off yet.
+fn turn_off_new(instance: &hypr_ipc::Instance, off: &Mutex<Off>) -> Result<()> {
+    let devices = instance.input_devices()?;
+    let mut off = off.lock().unwrap();
+    for device in devices.into_iter().filter(|d| is_physical(d)) {
+        if !off.devices.contains(&device) {
+            tracing::info!(device, "local input off");
+            off.turn_off(instance, device)?;
+        }
+    }
+    Ok(())
 }
 
 impl Drop for InputBlock {
     fn drop(&mut self) {
-        enable(&self.instance, &self.devices);
+        drop(self.stop.take());
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+        enable(&self.instance, &self.off.lock().unwrap().devices);
         let _ = self.guard.kill();
         let _ = self.guard.wait();
     }
@@ -194,15 +267,24 @@ fn enable(instance: &hypr_ipc::Instance, devices: &[String]) {
     }
 }
 
-/// The guard's whole life: wait for the server `pid` to end, then turn
-/// `devices` back on.
-pub fn restore_input_after(pid: u32, instance: Option<&str>, devices: &[String]) -> Result<()> {
+/// The guard's whole life: wait for the server `pid` to end, then turn the
+/// devices in `record` back on.
+pub fn restore_input_after(
+    pid: u32,
+    instance: Option<&str>,
+    record: &std::path::Path,
+) -> Result<()> {
     let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
     while proc.exists() {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(500));
     }
+    let mut devices = String::new();
+    std::fs::File::open(record)
+        .context("open the privacy record")?
+        .read_to_string(&mut devices)?;
+    let devices: Vec<String> = devices.lines().map(str::to_string).collect();
     let instance = hypr_ipc::Instance::discover(instance)?;
-    enable(&instance, devices);
+    enable(&instance, &devices);
     Ok(())
 }
 

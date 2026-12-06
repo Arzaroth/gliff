@@ -138,6 +138,9 @@ struct App {
     /// The session menu, hidden until something adds an entry to it.
     session_btn: gtk::MenuButton,
     session_list: gtk::Box,
+    privacy_check: gtk::CheckButton,
+    /// Set while the check follows the session, so it sends nothing.
+    privacy_syncing: Cell<bool>,
     /// Evdev codes currently held on the remote, so they can all be released
     /// when the keyboard is handed back to the local compositor.
     pressed_keys: RefCell<BTreeSet<u32>>,
@@ -461,6 +464,8 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         view_scale: Cell::new(1.0),
         session_btn: session_btn.clone(),
         session_list,
+        privacy_check: gtk::CheckButton::with_label("Privacy mode"),
+        privacy_syncing: Cell::new(false),
         pressed_keys: RefCell::new(BTreeSet::new()),
         released: Cell::new(false),
         config_path: Config::default_path(),
@@ -1523,6 +1528,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                 Status::Privacy(enabled) => {
                     let asked = s.privacy_on.replace(enabled);
                     if is_active(&ui, &s) {
+                        sync_privacy(&ui);
                         show_hint(
                             &ui,
                             match (enabled, asked) {
@@ -2359,47 +2365,48 @@ fn device_scale(ui: &App) -> f64 {
 /// Privacy mode, for a session on a private screen: covers the remote's
 /// other screens and turns its own input off while on.
 fn install_privacy_entry(ui: &Rc<App>) {
-    let privacy = gtk::CheckButton::with_label("Privacy mode");
+    let privacy = &ui.privacy_check;
     privacy.set_tooltip_text(Some(
         "Black out the remote's other screens and its own keyboard and mouse while you use a private screen",
     ));
-    let syncing = Rc::new(Cell::new(false));
-    {
-        let weak = Rc::downgrade(ui);
-        let syncing = syncing.clone();
-        privacy.connect_toggled(move |check| {
-            if syncing.get() {
-                return;
-            }
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            if let Some(s) = active(&ui).filter(|s| s.coverable.get()) {
-                s.privacy_on.set(check.is_active());
-                send_to(
-                    &s,
-                    ClientMsg::Privacy {
-                        enabled: check.is_active(),
-                    },
-                );
-            }
-        });
-    }
-    add_session_entry(ui, &privacy);
+    let weak = Rc::downgrade(ui);
+    privacy.connect_toggled(move |check| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        if ui.privacy_syncing.get() {
+            return;
+        }
+        if let Some(s) = active(&ui).filter(|s| s.coverable.get()) {
+            s.privacy_on.set(check.is_active());
+            send_to(
+                &s,
+                ClientMsg::Privacy {
+                    enabled: check.is_active(),
+                },
+            );
+        }
+    });
+    add_session_entry(ui, privacy);
     let weak = Rc::downgrade(ui);
     ui.session_btn
         .popover()
         .expect("the session menu has a popover")
         .connect_show(move |_| {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            let coverable = active(&ui).filter(|s| s.connected.get() && s.coverable.get());
-            syncing.set(true);
-            privacy.set_sensitive(coverable.is_some());
-            privacy.set_active(coverable.is_some_and(|s| s.privacy_on.get()));
-            syncing.set(false);
+            if let Some(ui) = weak.upgrade() {
+                sync_privacy(&ui);
+            }
         });
+}
+
+/// Show the shown session's privacy mode in the menu.
+fn sync_privacy(ui: &App) {
+    let coverable = active(ui).filter(|s| s.connected.get() && s.coverable.get());
+    ui.privacy_syncing.set(true);
+    ui.privacy_check.set_sensitive(coverable.is_some());
+    ui.privacy_check
+        .set_active(coverable.is_some_and(|s| s.privacy_on.get()));
+    ui.privacy_syncing.set(false);
 }
 
 /// Add an entry to the session menu, which shows from its first entry on.

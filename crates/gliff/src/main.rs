@@ -87,7 +87,12 @@ struct Cli {
     /// Run COMMAND on the remote machine as an app in a window of its own:
     /// it gets a private screen the size of this window, the window takes
     /// its title, and closing either closes the other. With ssh only.
-    #[arg(long, value_name = "COMMAND", conflicts_with_all = ["output", "headless"])]
+    #[arg(
+        long,
+        value_name = "COMMAND",
+        requires = "host",
+        conflicts_with_all = ["output", "headless", "connect"]
+    )]
     app: Option<String>,
 }
 
@@ -2505,6 +2510,16 @@ mod tests {
                 "me@box"
             ]
         );
+    }
+
+    #[test]
+    fn an_app_needs_an_ssh_host() {
+        use clap::Parser;
+        assert!(Cli::try_parse_from(["gliff", "--app", "foot"]).is_err());
+        assert!(
+            Cli::try_parse_from(["gliff", "--app", "foot", "--connect", "h:1", "me@box"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["gliff", "--app", "foot", "me@box"]).is_ok());
     }
 
     type Input = tokio::sync::mpsc::UnboundedReceiver<clipboard::ToWorker>;

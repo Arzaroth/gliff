@@ -19,7 +19,8 @@
 #      (fcitx5), when fcitx5 and foot are installed
 #  12. focus changes do not stack shortcut-inhibit handlers
 #  14. privacy mode covers the other screens, a new one included, and turns
-#      their keyboard off, until the client leaves or the server dies
+#      their keyboard off, until the client leaves or the server dies; a
+#      second session cannot turn it on
 #
 # Exits non-zero on the first failure.
 set -uo pipefail
@@ -423,6 +424,15 @@ print(sum(pixels) // max(len(pixels), 1))'
     [ "$(brightness "$plugged")" = 0 ] || fail "privacy: a screen plugged in meanwhile is not covered"
     hyprctl output remove "$plugged" >/dev/null 2>&1
     [ "$(typed_line b)" = "a " ] || fail "privacy: the remote's own keyboard still types ($(cat "$privtyped"))"
+    "$SERVER" --listen 127.0.0.1:9059 --headless --instance "$NEST_SIG" >/tmp/gliff-e2e-privacy-second.log 2>&1 &
+    p2sp=$!; PIDS+=("$p2sp"); sleep 2
+    priv2=$(mktemp)
+    GLIFF_PRIVACY=1 timeout 20 $PROBE --video "$CLIENT_VIDEO" serve-test --connect 127.0.0.1:9059 --frames 100000 >"$priv2" 2>&1 &
+    p2cp=$!; PIDS+=("$p2cp")
+    wait_recv "PRIVACY: " "$priv2" || fail "privacy: a second session got no answer ($(tail -3 "$priv2" | tr '\n' ' '))"
+    grep -q "PRIVACY: off" "$priv2" || fail "privacy: a second session turned privacy mode on as well"
+    kill "$p2cp" 2>/dev/null; sleep 1; kill "$p2sp" 2>/dev/null; sleep 1
+    [ "$(typed_line b)" = "a " ] || fail "privacy: a second session ending turned the keyboard back on ($(cat "$privtyped"))"
     kill "$pcp" "$pdp"; sleep 2; kill "$psp" 2>/dev/null; sleep 1
     [ "$(brightness "$screen")" -gt 0 ] || fail "privacy: $screen stays covered after the client left"
     [ "$(typed_line c)" = "a c " ] || fail "privacy: the keyboard did not come back after the client left ($(cat "$privtyped"))"
@@ -431,7 +441,7 @@ print(sum(pixels) // max(len(pixels), 1))'
     [ "$(typed_line d)" = "a c d " ] || fail "privacy: the keyboard did not come back after the server died ($(cat "$privtyped"))"
     [ "$(brightness "$screen")" -gt 0 ] || fail "privacy: $screen stays covered after the server died"
     hyprctl dispatch "hl.dsp.window.close({ window = \"title:e2e-private\" })" >/dev/null 2>&1
-    rm -f "$privtyped" "$privlog"
+    rm -f "$privtyped" "$privlog" "$priv2"
     echo "   privacy mode PASS"
 else
     echo "   skipped (needs foot, grim and an outer Hyprland)"

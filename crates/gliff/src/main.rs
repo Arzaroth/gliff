@@ -139,9 +139,6 @@ struct App {
     /// Size of the video widget in device pixels, rounded down to even.
     view_size: Cell<(u32, u32)>,
     view_scale: Cell<f64>,
-    /// The session menu, hidden until something adds an entry to it.
-    session_btn: gtk::MenuButton,
-    session_list: gtk::Box,
     /// Tabs' machines lock their screens when the connection ends.
     lock_on_disconnect: Cell<bool>,
     /// Evdev codes currently held on the remote, so they can all be released
@@ -185,8 +182,6 @@ struct Session {
     headless: Cell<bool>,
     /// The server can lock its screen.
     lockable: Cell<bool>,
-    /// The connection (`conn`) last told to lock on disconnect.
-    lock_armed_conn: Cell<u64>,
     /// Size of the stream the server is sending, from the last decoded frame.
     stream_size: Cell<(u32, u32)>,
     /// The full-quality fit size the stream is drawn into; equals the stream
@@ -232,7 +227,6 @@ impl Session {
             connected: Cell::new(false),
             headless: Cell::new(false),
             lockable: Cell::new(false),
-            lock_armed_conn: Cell::new(0),
             stream_size: Cell::new((0, 0)),
             stream_view: Cell::new((0, 0)),
             server_view: Cell::new((0, 0)),
@@ -350,15 +344,9 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         .icon_name("utilities-system-monitor-symbolic")
         .tooltip_text("Show stats")
         .build();
-    let session_list = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(2)
-        .build();
     let session_btn = gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
         .tooltip_text("Session")
-        .popover(&gtk::Popover::builder().child(&session_list).build())
-        .visible(false)
         .build();
     let tabs = gtk::Box::builder().spacing(6).build();
     let tabs_scroller = gtk::ScrolledWindow::builder()
@@ -471,8 +459,6 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         local_clipboard: RefCell::new(None),
         view_size: Cell::new((0, 0)),
         view_scale: Cell::new(1.0),
-        session_btn: session_btn.clone(),
-        session_list,
         lock_on_disconnect: Cell::new(Config::load(&Config::default_path()).lock_on_disconnect),
         pressed_keys: RefCell::new(BTreeSet::new()),
         released: Cell::new(false),
@@ -483,7 +469,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
 
     install_input_handlers(&ui, &video, &window, hotkey);
     install_resize_handler(&ui);
-    install_lock_entries(&ui);
+    install_lock_menu(&ui, &session_btn);
     install_address_bar(&ui, &connect_btn);
     install_tab_drop(&ui);
     refresh_tabs(&ui);
@@ -1645,9 +1631,9 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     headless,
                     lockable,
                 } => {
+                    // Arming again on a later StreamConfig changes nothing.
                     s.lockable.set(lockable);
-                    let first_connected = s.lock_armed_conn.replace(s.conn.get()) != s.conn.get();
-                    if first_connected && lockable && ui.lock_on_disconnect.get() {
+                    if lockable && ui.lock_on_disconnect.get() {
                         send_to(&s, ClientMsg::LockOnDisconnect { enabled: true });
                     }
                     s.server_view.set((view_width, view_height));
@@ -2609,26 +2595,37 @@ fn device_scale(ui: &App) -> f64 {
         .map_or(ui.video.scale_factor() as f64, |s| s.scale())
 }
 
-/// Lock the shown machine now, and have every tab's machine lock when its
-/// connection ends, a choice kept in the config.
-fn install_lock_entries(ui: &Rc<App>) {
+/// The session menu: lock the shown machine now, and have every tab's
+/// machine lock when its connection ends, a choice kept in the config.
+fn install_lock_menu(ui: &Rc<App>, button: &gtk::MenuButton) {
     let lock_now = gtk::Button::builder()
         .label("Lock remote screen")
         .has_frame(false)
         .build();
+    let lock_later = gtk::CheckButton::with_label("Lock when disconnecting");
+    lock_later.set_active(ui.lock_on_disconnect.get());
+    let entries = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .build();
+    entries.append(&lock_now);
+    entries.append(&lock_later);
+    let popover = gtk::Popover::builder().child(&entries).build();
+    button.set_popover(Some(&popover));
+
     let weak = Rc::downgrade(ui);
+    let menu = popover.downgrade();
     lock_now.connect_clicked(move |_| {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        ui.session_btn.popdown();
+        if let Some(menu) = menu.upgrade() {
+            menu.popdown();
+        }
         if let Some(s) = active(&ui).filter(|s| s.lockable.get()) {
             send_to(&s, ClientMsg::LockScreen);
         }
     });
-    add_session_entry(ui, &lock_now);
-    let lock_later = gtk::CheckButton::with_label("Lock when disconnecting");
-    lock_later.set_active(ui.lock_on_disconnect.get());
     let weak = Rc::downgrade(ui);
     lock_later.connect_toggled(move |check| {
         let Some(ui) = weak.upgrade() else {
@@ -2643,24 +2640,13 @@ fn install_lock_entries(ui: &Rc<App>) {
             send_to(s, ClientMsg::LockOnDisconnect { enabled });
         }
     });
-    add_session_entry(ui, &lock_later);
     let weak = Rc::downgrade(ui);
-    ui.session_btn
-        .popover()
-        .expect("the session menu has a popover")
-        .connect_show(move |_| {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            lock_now
-                .set_sensitive(active(&ui).is_some_and(|s| s.connected.get() && s.lockable.get()));
-        });
-}
-
-/// Add an entry to the session menu, which shows from its first entry on.
-fn add_session_entry(ui: &App, entry: &impl IsA<gtk::Widget>) {
-    ui.session_list.append(entry);
-    ui.session_btn.set_visible(true);
+    popover.connect_show(move |_| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        lock_now.set_sensitive(active(&ui).is_some_and(|s| s.connected.get() && s.lockable.get()));
+    });
 }
 
 #[cfg(test)]

@@ -247,14 +247,21 @@ Every crate with `unsafe` documents the safety requirements at each block.
   connection: an output that appears gets a cover once it has a name, one
   that goes drops its own. The compositor removes the surfaces when the
   connection closes, so a dying server cannot leave screens covered. The
-  server also turns every physical input device off through hyprctl
-  (`device[name]:enabled`, or `hl.device` on a Lua config); the virtual
-  keyboard and pointer that carry the session's input, and an input
-  method's, stay on. Devices do not go away with a connection, so a guard
-  started with privacy mode, the server binary run with a hidden
+  server first turns every physical input device off through hyprctl
+  (`device[name]:enabled`, or `hl.device` on a Lua config), and refuses
+  privacy mode if it cannot; the virtual keyboard and pointer that carry
+  the session's input, and an input method's, stay on. It checks the
+  devices every second, so one plugged in meanwhile goes off too. Each
+  device is written to a record in `$XDG_RUNTIME_DIR/gliff` before it goes
+  off, and a lock on that record keeps privacy mode to one session per
+  desktop. Devices do not go away with a connection, so a guard started
+  with privacy mode, the server binary run with a hidden
   `--restore-input-after PID` and in a process group of its own, waits for
-  the server to end and turns them back on if it died first. A mirrored
-  session refuses: covering the screen it shows would only send black.
+  the server to end and turns the recorded devices back on if it died
+  first. The record is the guard's stdin, so the guard holds the lock until
+  it is done. Hyprland does not report whether a device is enabled, so
+  every recorded device comes back on. A mirrored session refuses:
+  covering the screen it shows would only send black.
 
 - **Clipboard.** Lazy, typed and chunked; `gliff_proto::clipboard` has the
   rules and `gliff_transport::clipboard` the engine both peers run. A new

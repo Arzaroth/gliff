@@ -46,13 +46,6 @@ impl App {
         command: &str,
     ) -> Result<(Self, tokio::sync::mpsc::UnboundedReceiver<Poll>)> {
         let workspace = format!("gliff-app-{}", std::process::id());
-        instance
-            .bare_workspace_on(&workspace, output)
-            .context("pin the app's workspace to the private screen")?;
-        instance
-            .exec_on_workspace(&workspace, command)
-            .context("start the app")?;
-        tracing::info!(command, workspace, "app started");
         let (polls, polled) = tokio::sync::mpsc::unbounded_channel();
         let (stop, stopped) = std::sync::mpsc::channel();
         let mut watch = Watch {
@@ -77,12 +70,21 @@ impl App {
                     }
                 }
             })?;
+        // The app exists before the command runs, so a failed start below
+        // still closes whatever opened.
         let app = Self {
             instance: instance.clone(),
             workspace,
             stop: Some(stop),
             watcher: Some(watcher),
         };
+        instance
+            .bare_workspace_on(&app.workspace, output)
+            .context("pin the app's workspace to the private screen")?;
+        instance
+            .exec_on_workspace(&app.workspace, command)
+            .context("start the app")?;
+        tracing::info!(command, workspace = app.workspace, "app started");
         Ok((app, polled))
     }
 }

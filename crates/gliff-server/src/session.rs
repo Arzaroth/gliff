@@ -305,6 +305,10 @@ where
                 }
                 Some(Inbound::Clipboard(msg, payload)) => {
                     last_heard = Instant::now();
+                    // A host copy already queued counts before a client offer that crossed it.
+                    while let Ok(ev) = clip_ev_rx.try_recv() {
+                        clipboard.on_compositor_event(ev);
+                    }
                     clipboard.on_peer_msg(msg, payload);
                     ControlFlow::Continue(())
                 }
@@ -678,6 +682,10 @@ impl Session {
             }
             ClientMsg::Keymap { .. } => {}
             ClientMsg::LockScreen | ClientMsg::LockOnDisconnect { .. } => {}
+            ClientMsg::Locks { caps, num } => {
+                tracing::debug!(caps, num, "client locks");
+                self.inject(InputCmd::SetLocks { caps, num })
+            }
             ClientMsg::Hello { .. } => anyhow::bail!("unexpected second Hello"),
         }
         Ok(ControlFlow::Continue(()))

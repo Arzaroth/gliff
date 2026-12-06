@@ -12,13 +12,24 @@ use anyhow::{Context, Result};
 /// How long an app may take to open its first window.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How often the app's windows are listed.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
 pub enum Poll {
-    Running,
     Title(String),
     Closed,
 }
 
+/// The running app. A thread lists its windows, since a slow compositor
+/// would hold up the session's loop, and reports a new title or the close.
 pub struct App {
+    instance: hypr_ipc::Instance,
+    workspace: String,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    watcher: Option<std::thread::JoinHandle<()>>,
+}
+
+struct Watch {
     instance: hypr_ipc::Instance,
     workspace: String,
     started: Instant,
@@ -27,7 +38,13 @@ pub struct App {
 }
 
 impl App {
-    pub fn launch(instance: &hypr_ipc::Instance, output: &str, command: &str) -> Result<Self> {
+    /// Start `command`; its title changes and its close arrive on the
+    /// returned channel.
+    pub fn launch(
+        instance: &hypr_ipc::Instance,
+        output: &str,
+        command: &str,
+    ) -> Result<(Self, tokio::sync::mpsc::UnboundedReceiver<Poll>)> {
         let workspace = format!("gliff-app-{}", std::process::id());
         instance
             .bare_workspace_on(&workspace, output)
@@ -36,46 +53,77 @@ impl App {
             .exec_on_workspace(&workspace, command)
             .context("start the app")?;
         tracing::info!(command, workspace, "app started");
-        Ok(Self {
+        let (polls, polled) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let mut watch = Watch {
             instance: instance.clone(),
-            workspace,
+            workspace: workspace.clone(),
             started: Instant::now(),
             opened: false,
             title: String::new(),
-        })
+        };
+        let watcher = std::thread::Builder::new()
+            .name("gliff-app".into())
+            .spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(POLL_INTERVAL)
+                {
+                    let poll = watch.poll();
+                    let closed = matches!(poll, Some(Poll::Closed));
+                    if let Some(poll) = poll {
+                        if polls.send(poll).is_err() || closed {
+                            return;
+                        }
+                    }
+                }
+            })?;
+        let app = Self {
+            instance: instance.clone(),
+            workspace,
+            stop: Some(stop),
+            watcher: Some(watcher),
+        };
+        Ok((app, polled))
     }
+}
 
-    fn windows(&self) -> Result<Vec<hypr_ipc::Client>> {
-        Ok(on_workspace(self.instance.clients()?, &self.workspace))
-    }
-
-    pub fn poll(&mut self) -> Poll {
-        let windows = match self.windows() {
-            Ok(windows) => windows,
+impl Watch {
+    fn poll(&mut self) -> Option<Poll> {
+        let windows = match self.instance.clients() {
+            Ok(clients) => on_workspace(clients, &self.workspace),
             Err(e) => {
                 tracing::debug!(error = %e, "cannot list the app's windows");
-                return Poll::Running;
+                return None;
             }
         };
         let Some(first) = windows.first() else {
             if self.opened || self.started.elapsed() >= OPEN_TIMEOUT {
                 tracing::info!(opened = self.opened, "app closed");
-                return Poll::Closed;
+                return Some(Poll::Closed);
             }
-            return Poll::Running;
+            return None;
         };
         self.opened = true;
         if first.title != self.title {
             self.title = first.title.clone();
-            return Poll::Title(self.title.clone());
+            return Some(Poll::Title(self.title.clone()));
         }
-        Poll::Running
+        None
     }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
-        for window in self.windows().unwrap_or_default() {
+        drop(self.stop.take());
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+        let windows = self
+            .instance
+            .clients()
+            .map(|clients| on_workspace(clients, &self.workspace))
+            .unwrap_or_default();
+        for window in windows {
             if let Err(e) = self.instance.close_window(&window.address) {
                 tracing::warn!(error = %e, "cannot close the app's window");
             }

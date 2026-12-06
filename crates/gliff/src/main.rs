@@ -301,8 +301,6 @@ fn machine_name(endpoint: &Endpoint) -> &str {
     }
 }
 
-/// Title in the `Document — App` form used by GNOME apps, so the machine
-/// is what a task switcher shows first.
 /// Start another gliff window running `command` on `target`'s machine.
 fn open_remote_app(target: &SshTarget, command: &str) -> std::io::Result<()> {
     std::process::Command::new(std::env::current_exe()?)
@@ -327,6 +325,8 @@ fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// Title in the `Document — App` form used by GNOME apps, so the machine
+/// is what a task switcher shows first.
 fn window_title(endpoint: &Endpoint) -> String {
     format!("{} — Gliff", machine_name(endpoint))
 }

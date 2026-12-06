@@ -301,22 +301,27 @@ fn machine_name(endpoint: &Endpoint) -> &str {
     }
 }
 
-/// Start another gliff window running `command` on `target`'s machine.
-fn open_remote_app(target: &SshTarget, command: &str) -> std::io::Result<()> {
+/// Start another gliff window running `command` on `target`'s machine,
+/// sharing the clipboard only if this one does.
+fn open_remote_app(target: &SshTarget, command: &str, no_clipboard: bool) -> std::io::Result<()> {
     std::process::Command::new(std::env::current_exe()?)
-        .args(remote_app_args(target, command))
+        .args(remote_app_args(target, command, no_clipboard))
         .spawn()
         .map(drop)
 }
 
-fn remote_app_args(target: &SshTarget, command: &str) -> Vec<String> {
-    vec![
+fn remote_app_args(target: &SshTarget, command: &str, no_clipboard: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec![
         "--app".into(),
         command.into(),
         "--server-bin".into(),
         target.server_bin.clone(),
-        target.host.clone(),
-    ]
+    ];
+    if no_clipboard {
+        args.push("--no-clipboard".into());
+    }
+    args.push(target.host.clone());
+    args
 }
 
 /// `text` quoted for a POSIX shell: ssh hands the remote shell its
@@ -2436,7 +2441,7 @@ fn install_app_entry(ui: &Rc<App>) {
         }
         ui.session_btn.popdown();
         entry.set_text("");
-        match open_remote_app(&target, &command) {
+        match open_remote_app(&target, &command, ui.cli.no_clipboard) {
             Ok(()) => show_hint(&ui, &format!("Opening {command}…")),
             Err(e) => show_hint(&ui, &format!("Cannot open {command}: {e}")),
         }
@@ -2480,12 +2485,23 @@ mod tests {
         let mut target = SshTarget::new("me@box".to_string());
         target.server_bin = "/opt/gliff-server".into();
         assert_eq!(
-            remote_app_args(&target, "firefox --new-window"),
+            remote_app_args(&target, "firefox --new-window", false),
             [
                 "--app",
                 "firefox --new-window",
                 "--server-bin",
                 "/opt/gliff-server",
+                "me@box"
+            ]
+        );
+        assert_eq!(
+            remote_app_args(&target, "firefox", true),
+            [
+                "--app",
+                "firefox",
+                "--server-bin",
+                "/opt/gliff-server",
+                "--no-clipboard",
                 "me@box"
             ]
         );

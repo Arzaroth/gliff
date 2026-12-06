@@ -659,6 +659,9 @@ where
                     }
                     cmd = input.recv() => match cmd {
                         Some(ToWorker::Send(ClientMsg::Locks { .. })) if !server_locks => continue,
+                        Some(ToWorker::Send(
+                            ClientMsg::LockScreen | ClientMsg::LockOnDisconnect { .. },
+                        )) if !lockable => continue,
                         Some(ToWorker::Send(ClientMsg::Key { keycode, pressed }))
                             if !server_client_repeat
                                 && is_legacy_repeat(&mut held_keys, keycode, pressed) =>

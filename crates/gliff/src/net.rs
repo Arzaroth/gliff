@@ -14,8 +14,8 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
-    ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_LOCK_STATE,
-    PROTOCOL_VERSION,
+    ClipboardMsg, Codec, ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, ERROR_SETUP,
+    FEATURE_LOCK_STATE, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
@@ -125,11 +125,17 @@ struct Incompatible(String);
 #[error("{0}")]
 struct EndedByHost(String);
 
+#[derive(Debug, thiserror::Error)]
+#[error("server error {ERROR_SETUP}: {0}")]
+struct NoAutoOutput(String);
+
 fn server_error(code: u16, message: String) -> anyhow::Error {
     if is_incompatible(code) {
         Incompatible(message).into()
     } else if code == ERROR_ENDED_BY_HOST {
         EndedByHost(message).into()
+    } else if code == ERROR_SETUP && message == "no output auto" {
+        NoAutoOutput(message).into()
     } else {
         anyhow::anyhow!("server error {code}: {message}")
     }
@@ -374,15 +380,17 @@ impl Worker {
                     .await
                 }
                 Endpoint::Ssh(ref target) => {
-                    let ssh = spawn_ssh(target)?;
-                    session(
-                        ssh.stdout,
-                        ssh.stdin,
+                    run_with_fallback(
+                        target,
                         self.video,
                         self.frames,
                         self.status,
                         self.input,
                         self.keymap,
+                        |t| {
+                            let ssh = spawn_ssh(t)?;
+                            Ok((ssh.stdout, ssh.stdin, ssh.child))
+                        },
                     )
                     .await
                 }
@@ -470,15 +478,120 @@ fn tier_label(pipeline: Option<VideoPipeline>, decoder: &VideoDecoder) -> String
     format!("{server}→{}", decoder.label())
 }
 
+/// If `target` asks the remote server to pick an output automatically (no
+/// explicit `--output <name>` and not already `--headless`), return a copy
+/// that asks for `--headless` instead. Handles `--output=auto` and any extra
+/// server flags defensively. Compatibility shim for older servers that reject
+/// `--output auto` with `no output auto` instead of falling back on their own.
+fn headless_fallback_target(target: &SshTarget) -> Option<SshTarget> {
+    let mut args = Vec::with_capacity(target.server_args.len() + 1);
+    let mut i = 0;
+    while i < target.server_args.len() {
+        let arg = &target.server_args[i];
+        if arg == "--headless" {
+            return None;
+        }
+        if arg == "--output" {
+            match target.server_args.get(i + 1).map(String::as_str) {
+                Some("auto") => {
+                    i += 2;
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+        if let Some(val) = arg.strip_prefix("--output=") {
+            if val == "auto" {
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        args.push(arg.clone());
+        i += 1;
+    }
+    args.push("--headless".into());
+    let mut fallback = target.clone();
+    fallback.server_args = args;
+    Some(fallback)
+}
+
+/// Completed handshake state handed from `negotiate` to `run_session`.
+struct Negotiated<R, W> {
+    reader: Framed<R>,
+    writer: Framed<W>,
+    cfg: Config,
+    pipeline: Option<VideoPipeline>,
+    headless: bool,
+    server_locks: bool,
+}
+
+/// Connect over SSH and, if an older server reports `no output auto` for an
+/// automatic output request, immediately retry in `--headless` mode.
+async fn run_with_fallback<C, R, W, G>(
+    target: &SshTarget,
+    video: VideoMode,
+    frames: SyncSender<Picture>,
+    status: StdSender<Status>,
+    input: UnboundedReceiver<ToWorker>,
+    mut keymap: Keymap,
+    mut connect: C,
+) -> anyhow::Result<()>
+where
+    C: FnMut(&SshTarget) -> anyhow::Result<(R, W, G)>,
+    R: AsyncRead + Unpin + 'static,
+    W: AsyncWrite + Unpin + 'static,
+{
+    // Spawn SSH before GPU setup so the SSH handshake overlaps with Vulkan and
+    // VA-API initialization; reuse the opened GPU if the headless retry runs.
+    let (rd, wr, guard) = connect(target)?;
+    let gpu = open_gpu(video);
+    let (negotiated, _guard) = match negotiate(rd, wr, &gpu, &mut keymap).await {
+        Ok(negotiated) => (negotiated, guard),
+        Err(e) if e.is::<NoAutoOutput>() => {
+            let Some(headless_target) = headless_fallback_target(target) else {
+                return Err(e);
+            };
+            drop(guard);
+            if input.is_closed() {
+                return Ok(());
+            }
+            tracing::info!(
+                host = %target.host,
+                "remote has no active output to mirror; retrying in headless mode"
+            );
+            let (rd, wr, guard) = connect(&headless_target)?;
+            (negotiate(rd, wr, &gpu, &mut keymap).await?, guard)
+        }
+        Err(e) => return Err(e),
+    };
+    run_session(negotiated, gpu, frames, status, input, keymap).await
+}
+
 async fn session<R, W>(
     rd: R,
     wr: W,
     video: VideoMode,
     frames: SyncSender<Picture>,
     status: StdSender<Status>,
-    mut input: UnboundedReceiver<ToWorker>,
+    input: UnboundedReceiver<ToWorker>,
     mut keymap: Keymap,
 ) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin + 'static,
+    W: AsyncWrite + Unpin + 'static,
+{
+    let gpu = open_gpu(video);
+    let negotiated = negotiate(rd, wr, &gpu, &mut keymap).await?;
+    run_session(negotiated, gpu, frames, status, input, keymap).await
+}
+
+async fn negotiate<R, W>(
+    rd: R,
+    wr: W,
+    gpu: &Option<Arc<Gpu>>,
+    keymap: &mut Keymap,
+) -> anyhow::Result<Negotiated<R, W>>
 where
     R: AsyncRead + Unpin + 'static,
     W: AsyncWrite + Unpin + 'static,
@@ -486,7 +599,6 @@ where
     let mut reader = Framed::new(rd);
     let mut writer = Framed::new(wr);
 
-    let gpu = open_gpu(video);
     let caps = ClientCaps {
         codecs: vec![Codec::H264],
         max_width: MAX_STREAM.0,
@@ -520,7 +632,7 @@ where
     let mut got_ack = false;
     let mut headless = false;
     let mut server_locks = false;
-    let (mut cfg, pipeline) = loop {
+    let (cfg, pipeline) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
                 version,
@@ -563,6 +675,36 @@ where
             other => anyhow::bail!("unexpected message before StreamConfig: {other:?}"),
         }
     };
+    Ok(Negotiated {
+        reader,
+        writer,
+        cfg,
+        pipeline,
+        headless,
+        server_locks,
+    })
+}
+
+async fn run_session<R, W>(
+    negotiated: Negotiated<R, W>,
+    gpu: Option<Arc<Gpu>>,
+    frames: SyncSender<Picture>,
+    status: StdSender<Status>,
+    mut input: UnboundedReceiver<ToWorker>,
+    mut keymap: Keymap,
+) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin + 'static,
+    W: AsyncWrite + Unpin + 'static,
+{
+    let Negotiated {
+        mut reader,
+        mut writer,
+        mut cfg,
+        pipeline,
+        headless,
+        server_locks,
+    } = negotiated;
     let mut decoder = new_decoder(&gpu, cfg.chroma, cfg.stream.0, cfg.stream.1)?;
     let mut video_label = tier_label(pipeline, &decoder);
     let _ = status.send(Status::Connected {
@@ -1277,7 +1419,7 @@ mod stream_tests {
 #[cfg(test)]
 mod session_tests {
     use super::*;
-    use gliff_proto::{SessionInfo, ERROR_SETUP, ERROR_VERSION};
+    use gliff_proto::{SessionInfo, ERROR_VERSION};
     use std::future::Future;
     use std::sync::mpsc::Receiver;
     use std::time::Duration;
@@ -1613,9 +1755,311 @@ mod session_tests {
 
     #[test]
     fn server_error_codes_map_to_statuses() {
-        let status = |code| error_status(server_error(code, "m".into()));
-        assert!(matches!(status(ERROR_VERSION), Status::Incompatible(m) if m == "m"));
-        assert!(matches!(status(ERROR_ENDED_BY_HOST), Status::EndedByHost(m) if m == "m"));
-        assert!(matches!(status(ERROR_SETUP), Status::Error(m) if m == "server error 256: m"));
+        let status = |code, msg: &str| error_status(server_error(code, msg.into()));
+        assert!(matches!(status(ERROR_VERSION, "m"), Status::Incompatible(m) if m == "m"));
+        assert!(matches!(status(ERROR_ENDED_BY_HOST, "m"), Status::EndedByHost(m) if m == "m"));
+        assert!(matches!(status(ERROR_SETUP, "m"), Status::Error(m) if m == "server error 256: m"));
+        assert!(
+            matches!(status(ERROR_SETUP, "no output auto"), Status::Error(m) if m == "server error 256: no output auto")
+        );
+    }
+
+    #[test]
+    fn headless_fallback_target_rewrites_auto_and_leaves_explicit_alone() {
+        let target = |args: &[&str]| {
+            let mut t = SshTarget::new("user@host");
+            t.server_args = args.iter().map(|s| (*s).into()).collect();
+            t
+        };
+
+        assert_eq!(
+            headless_fallback_target(&target(&["--output", "auto"]))
+                .unwrap()
+                .server_args,
+            ["--headless"]
+        );
+        assert_eq!(
+            headless_fallback_target(&target(&["--output=auto"]))
+                .unwrap()
+                .server_args,
+            ["--headless"]
+        );
+        assert_eq!(
+            headless_fallback_target(&target(&[])).unwrap().server_args,
+            ["--headless"]
+        );
+        assert_eq!(
+            headless_fallback_target(&target(&["--low-bandwidth", "--output", "auto"]))
+                .unwrap()
+                .server_args,
+            ["--low-bandwidth", "--headless"]
+        );
+        assert!(headless_fallback_target(&target(&["--headless"])).is_none());
+        assert!(headless_fallback_target(&target(&["--output", "DP-1"])).is_none());
+        assert!(headless_fallback_target(&target(&["--output=DP-1"])).is_none());
+        assert!(headless_fallback_target(&target(&["--output"])).is_none());
+    }
+
+    #[test]
+    fn auto_ssh_retries_in_headless_mode_when_older_server_has_no_output() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let mut target = SshTarget::new("user@host");
+            target.server_args = vec!["--output".into(), "auto".into()];
+
+            let (frames_tx, _frames_rx) = std::sync::mpsc::sync_channel(2);
+            let (status_tx, status_rx) = std::sync::mpsc::channel();
+            let (input_tx, input_rx) = unbounded_channel();
+            let (_keymap_tx, keymap_rx) = tokio::sync::watch::channel("keymap".to_string());
+
+            let events = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+            let events_for_connect = events.clone();
+            struct TrackDrop {
+                id: usize,
+                events: Rc<std::cell::RefCell<Vec<String>>>,
+            }
+            impl Drop for TrackDrop {
+                fn drop(&mut self) {
+                    self.events.borrow_mut().push(format!("drop-{}", self.id));
+                }
+            }
+            let attempts = Rc::new(std::cell::RefCell::new(Vec::<Vec<String>>::new()));
+            let attempts_for_connect = attempts.clone();
+            let worker = tokio::task::spawn_local(async move {
+                run_with_fallback(
+                    &target,
+                    VideoMode::Cpu,
+                    frames_tx,
+                    status_tx,
+                    input_rx,
+                    keymap_rx,
+                    move |t| {
+                        let attempt = attempts_for_connect.borrow().len();
+                        attempts_for_connect
+                            .borrow_mut()
+                            .push(t.server_args.clone());
+                        events_for_connect
+                            .borrow_mut()
+                            .push(format!("connect-{attempt}"));
+                        let (client, server) = tokio::io::duplex(1 << 16);
+                        let (crd, cwr) = tokio::io::split(client);
+                        let (srd, swr) = tokio::io::split(server);
+                        tokio::task::spawn_local(async move {
+                            let mut srd = Framed::new(srd);
+                            let mut swr = Framed::new(swr);
+                            let hello = srd.read_msg::<ClientMsg>().await.unwrap();
+                            assert!(matches!(hello, ClientMsg::Hello { .. }));
+                            if attempt == 0 {
+                                swr.write_msg(&ServerMsg::error(ERROR_SETUP, "no output auto"))
+                                    .await
+                                    .unwrap();
+                            } else {
+                                swr.write_msg(&ServerMsg::HelloAck {
+                                    version: PROTOCOL_VERSION,
+                                    session: SessionInfo {
+                                        headless: true,
+                                        output: "gliff-1".into(),
+                                    },
+                                    outputs: Vec::new(),
+                                    features: features(),
+                                })
+                                .await
+                                .unwrap();
+                                swr.write_msg(&config((1280, 720), (1280, 720)))
+                                    .await
+                                    .unwrap();
+                                // Hold the connection open until the client closes.
+                                let _ = srd.read_msg::<ClientMsg>().await;
+                            }
+                        });
+                        Ok((
+                            crd,
+                            cwr,
+                            TrackDrop {
+                                id: attempt,
+                                events: events_for_connect.clone(),
+                            },
+                        ))
+                    },
+                )
+                .await
+            });
+
+            let connected = tokio::time::timeout(WAIT, async {
+                loop {
+                    while let Ok(s) = status_rx.try_recv() {
+                        if let Status::Connected { headless, .. } = s {
+                            return headless;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("connected after headless retry");
+            assert!(connected, "expected headless session after retry");
+            drop(input_tx);
+            tokio::time::timeout(WAIT, worker)
+                .await
+                .expect("worker finishes")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                *attempts.borrow(),
+                vec![vec!["--output", "auto"], vec!["--headless"]]
+            );
+            assert_eq!(
+                *events.borrow(),
+                vec!["connect-0", "drop-0", "connect-1", "drop-1"]
+            );
+        });
+    }
+
+    #[test]
+    fn headless_retry_failure_returns_the_retry_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let mut target = SshTarget::new("user@host");
+            target.server_args = vec!["--output".into(), "auto".into()];
+            let (frames_tx, _frames_rx) = std::sync::mpsc::sync_channel(2);
+            let (status_tx, _status_rx) = std::sync::mpsc::channel();
+            let (_input_tx, input_rx) = unbounded_channel();
+            let (_keymap_tx, keymap_rx) = tokio::sync::watch::channel("keymap".to_string());
+            let attempts = Rc::new(std::cell::Cell::new(0usize));
+            let attempts_c = attempts.clone();
+            let err = run_with_fallback(
+                &target,
+                VideoMode::Cpu,
+                frames_tx,
+                status_tx,
+                input_rx,
+                keymap_rx,
+                move |_| {
+                    let attempt = attempts_c.get();
+                    attempts_c.set(attempt + 1);
+                    let (client, server) = tokio::io::duplex(1 << 16);
+                    let (crd, cwr) = tokio::io::split(client);
+                    let (srd, swr) = tokio::io::split(server);
+                    tokio::task::spawn_local(async move {
+                        let mut srd = Framed::new(srd);
+                        let mut swr = Framed::new(swr);
+                        let _ = srd.read_msg::<ClientMsg>().await;
+                        let msg = if attempt == 0 {
+                            "no output auto"
+                        } else {
+                            "create headless output"
+                        };
+                        let _ = swr.write_msg(&ServerMsg::error(ERROR_SETUP, msg)).await;
+                    });
+                    Ok((crd, cwr, ()))
+                },
+            )
+            .await
+            .expect_err("retry error should be surfaced");
+            assert!(err.to_string().contains("create headless output"), "{err}");
+            assert_eq!(attempts.get(), 2);
+        });
+    }
+
+    #[test]
+    fn explicit_output_or_other_setup_error_does_not_retry_headless() {
+        for (server_args, server_msg) in [
+            (vec!["--output", "DP-1"], "no output DP-1"),
+            (vec!["--output", "auto"], "find Hyprland instance"),
+        ] {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            tokio::task::LocalSet::new().block_on(&rt, async {
+                let mut target = SshTarget::new("user@host");
+                target.server_args = server_args.iter().map(|s| (*s).into()).collect();
+                let (frames_tx, _frames_rx) = std::sync::mpsc::sync_channel(2);
+                let (status_tx, _status_rx) = std::sync::mpsc::channel();
+                let (_input_tx, input_rx) = unbounded_channel();
+                let (_keymap_tx, keymap_rx) = tokio::sync::watch::channel("keymap".to_string());
+                let attempts = Rc::new(std::cell::Cell::new(0usize));
+                let attempts_c = attempts.clone();
+                let msg = server_msg.to_string();
+                let err = run_with_fallback(
+                    &target,
+                    VideoMode::Cpu,
+                    frames_tx,
+                    status_tx,
+                    input_rx,
+                    keymap_rx,
+                    move |_| {
+                        attempts_c.set(attempts_c.get() + 1);
+                        let (client, server) = tokio::io::duplex(1 << 16);
+                        let (crd, cwr) = tokio::io::split(client);
+                        let (srd, swr) = tokio::io::split(server);
+                        let msg = msg.clone();
+                        tokio::task::spawn_local(async move {
+                            let mut srd = Framed::new(srd);
+                            let mut swr = Framed::new(swr);
+                            let _ = srd.read_msg::<ClientMsg>().await;
+                            let _ = swr.write_msg(&ServerMsg::error(ERROR_SETUP, msg)).await;
+                        });
+                        Ok((crd, cwr, ()))
+                    },
+                )
+                .await
+                .expect_err("should fail without retrying");
+                assert!(err.to_string().contains(server_msg), "{err}");
+                assert_eq!(attempts.get(), 1);
+            });
+        }
+    }
+
+    #[test]
+    fn cancelled_auto_ssh_does_not_spawn_headless_retry() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let mut target = SshTarget::new("user@host");
+            target.server_args = vec!["--output".into(), "auto".into()];
+            let (frames_tx, _frames_rx) = std::sync::mpsc::sync_channel(2);
+            let (status_tx, _status_rx) = std::sync::mpsc::channel();
+            let (input_tx, input_rx) = unbounded_channel();
+            let (_keymap_tx, keymap_rx) = tokio::sync::watch::channel("keymap".to_string());
+            let attempts = Rc::new(std::cell::Cell::new(0usize));
+            let attempts_c = attempts.clone();
+            // Drop UI input before the server replies with `no output auto`.
+            drop(input_tx);
+            run_with_fallback(
+                &target,
+                VideoMode::Cpu,
+                frames_tx,
+                status_tx,
+                input_rx,
+                keymap_rx,
+                move |_| {
+                    attempts_c.set(attempts_c.get() + 1);
+                    let (client, server) = tokio::io::duplex(1 << 16);
+                    let (crd, cwr) = tokio::io::split(client);
+                    let (srd, swr) = tokio::io::split(server);
+                    tokio::task::spawn_local(async move {
+                        let mut srd = Framed::new(srd);
+                        let mut swr = Framed::new(swr);
+                        let _ = srd.read_msg::<ClientMsg>().await;
+                        let _ = swr
+                            .write_msg(&ServerMsg::error(ERROR_SETUP, "no output auto"))
+                            .await;
+                    });
+                    Ok((crd, cwr, ()))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(attempts.get(), 1);
+        });
     }
 }

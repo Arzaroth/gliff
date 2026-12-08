@@ -2261,6 +2261,9 @@ mod tests {
 
     #[test]
     fn main_monitor_skips_disabled_fallback_and_gliff_headless_outputs() {
+        for name in ["gliff-", "gliff-a", "gliff-1x", "xgliff-1", "HEADLESS-2"] {
+            assert!(!is_gliff_headless(name), "{name} should not match");
+        }
         assert!(main_monitor(&[]).is_none());
         assert!(main_monitor(&[monitor("eDP-1", 0, true, true)]).is_none());
         assert!(main_monitor(&[monitor("FALLBACK", 0, true, false)]).is_none());

@@ -1795,6 +1795,7 @@ fn retarget(ui: &App, x: f64, y: f64) {
     }
     release_pressed_keys(ui);
     ui.video.set_cursor(next.cursor.borrow().as_ref());
+    send_locks(ui, &next);
     *ui.target.borrow_mut() = Some(next);
 }
 
@@ -2316,7 +2317,7 @@ fn install_input_handlers(
             tracing::debug!("video focused");
             ui.video_focused.set(true);
             sync_capture(&ui);
-            if let Some(s) = active(&ui) {
+            if let Some(s) = target(&ui) {
                 send_locks(&ui, &s);
             }
         });

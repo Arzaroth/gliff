@@ -693,8 +693,20 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
             eprintln!("CLIP-RECV-FILES: {} entries", files.len());
             Ok(None)
         }
+        let mut select_poll = tokio::time::interval(Duration::from_millis(100));
         while got < frames {
-            let msg = reader.read_msg::<ServerMsg>().await?;
+            let msg = tokio::select! {
+                msg = reader.read_msg::<ServerMsg>() => msg?,
+                _ = select_poll.tick(), if !selected && select_from.is_some() => {
+                    let name = select_from.as_ref().and_then(|file| std::fs::read_to_string(file).ok()).map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+                    if let Some(name) = name {
+                        selected = true;
+                        eprintln!("SELECTED {name}");
+                        writer.write_msg(&ClientMsg::SelectOutput { name }).await?;
+                    }
+                    continue;
+                }
+            };
             match msg {
                 ServerMsg::VideoFrame { frame_id, keyframe, data_len, aux_len, .. } => {
                     let main = reader.read_payload(data_len).await?;
@@ -721,12 +733,8 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                             writer.write_msg(&ClientMsg::Key { keycode, pressed: false }).await?;
                         }
                     }
-                    let choice = match &select_from {
-                        Some(file) => std::fs::read_to_string(file).ok().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
-                        None => select_output.clone().filter(|_| got >= 2),
-                    };
-                    if !selected {
-                        if let Some(name) = choice {
+                    if !selected && got >= 2 {
+                        if let Some(name) = select_output.clone() {
                             selected = true;
                             eprintln!("SELECTED {name}");
                             writer.write_msg(&ClientMsg::SelectOutput { name }).await?;

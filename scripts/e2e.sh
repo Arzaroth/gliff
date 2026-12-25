@@ -427,6 +427,8 @@ print(sum(pixels) // max(len(pixels), 1))'
     [ "$(brightness "$plugged")" = 0 ] || fail "privacy: a screen plugged in meanwhile is not covered"
     hyprctl output remove "$plugged" >/dev/null 2>&1
     [ "$(typed_line b)" = "a " ] || fail "privacy: the remote's own keyboard still types ($(cat "$privtyped"))"
+    hyprctl reload >/dev/null; sleep 1
+    [ "$(typed_line b)" = "a " ] || fail "privacy: a config reload turned the keyboard back on ($(cat "$privtyped"))"
     "$SERVER" --listen 127.0.0.1:9059 --headless --instance "$NEST_SIG" >/tmp/gliff-e2e-privacy-second.log 2>&1 &
     p2sp=$!; PIDS+=("$p2sp"); sleep 2
     priv2=$(mktemp)

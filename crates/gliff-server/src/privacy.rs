@@ -7,11 +7,13 @@
 //! long, so whoever sits there cannot type into or click the session.
 
 use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use rustix::event::{PollFd, PollFlags};
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_output, wl_output::WlOutput, wl_registry,
@@ -150,7 +152,7 @@ impl Privacy {
 struct InputBlock {
     instance: hypr_ipc::Instance,
     off: Arc<Mutex<Off>>,
-    stop: Option<std::sync::mpsc::Sender<()>>,
+    stop: Option<UnixStream>,
     watcher: Option<std::thread::JoinHandle<()>>,
     guard: Option<std::process::Child>,
     path: std::path::PathBuf,
@@ -228,30 +230,82 @@ impl InputBlock {
             guard: Some(guard),
             path,
         };
+        let reloads = block
+            .instance
+            .reloads()
+            .context("listen for config reloads")?;
         block.turn_off_new()?;
         tracing::info!(devices = ?block.off.lock().unwrap().off, "local input off");
-        let (stop, stopped) = std::sync::mpsc::channel();
+        let (stop, stopped) = UnixStream::pair()?;
         let instance = block.instance.clone();
         let off = block.off.clone();
         block.stop = Some(stop);
         block.watcher = Some(
             std::thread::Builder::new()
                 .name("gliff-privacy-input".into())
-                .spawn(move || {
-                    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                        stopped.recv_timeout(Duration::from_secs(1))
-                    {
-                        if let Err(e) = turn_off_new(&instance, &off) {
-                            tracing::warn!(error = %format!("{e:#}"), "cannot turn a new input off");
-                        }
-                    }
-                })?,
+                .spawn(move || keep_off(&instance, &off, &stopped, reloads))?,
         );
         Ok(block)
     }
 
     fn turn_off_new(&self) -> Result<()> {
         turn_off_new(&self.instance, &self.off)
+    }
+}
+
+/// Turn off new devices every second, and every device again as soon as a
+/// config reload turned them back on, until `stopped` closes.
+fn keep_off(
+    instance: &hypr_ipc::Instance,
+    off: &Mutex<Off>,
+    stopped: &UnixStream,
+    reloads: hypr_ipc::Reloads,
+) {
+    let mut reloads = Some(reloads);
+    loop {
+        let mut reloaded = false;
+        if reloads.is_none() {
+            reloads = instance.reloads().ok();
+            // One may have gone unseen without the connection.
+            reloaded = reloads.is_some();
+        }
+        let deadline = Instant::now() + DEVICE_CHECK;
+        while !reloaded {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let mut fds = vec![PollFd::new(stopped, PollFlags::IN)];
+            fds.extend(reloads.as_ref().map(|r| PollFd::new(r, PollFlags::IN)));
+            let timeout = rustix::event::Timespec {
+                tv_sec: left.as_secs() as _,
+                tv_nsec: left.subsec_nanos() as _,
+            };
+            if let Err(e) = rustix::event::poll(&mut fds, Some(&timeout)) {
+                if e != rustix::io::Errno::INTR {
+                    tracing::warn!(error = %e, "cannot wait for config reloads");
+                    std::thread::sleep(left);
+                }
+                continue;
+            }
+            if !fds[0].revents().is_empty() {
+                return;
+            }
+            match reloads.as_mut().map(|r| r.take()) {
+                Some(Ok(seen)) => reloaded = seen,
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "lost the compositor's events");
+                    reloads = None;
+                }
+                None => {}
+            }
+        }
+        if reloaded {
+            off.lock().unwrap().off.clear();
+        }
+        if let Err(e) = turn_off_new(instance, off) {
+            tracing::warn!(error = %format!("{e:#}"), "cannot turn an input off");
+        }
     }
 }
 
@@ -303,6 +357,9 @@ impl Drop for InputBlock {
             .spawn(move || guard.wait());
     }
 }
+
+/// How often new devices are looked for.
+const DEVICE_CHECK: Duration = Duration::from_secs(1);
 
 /// How often a device that would not come back on is tried again.
 const RESTORE_RETRY: Duration = Duration::from_secs(1);
@@ -676,6 +733,63 @@ mod tests {
         let devices = vec!["kbd".to_string(), "unplugged".to_string()];
         assert_eq!(enable(&instance, &devices), vec!["kbd".to_string()]);
         assert!(enable(&instance, &["kbd".to_string()]).is_empty());
+        let _ = instance.request("stop");
+        server.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_config_reload_turns_the_devices_off_again() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("gliff-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let instance = hypr_ipc::Instance {
+            signature: "sig".into(),
+            dir: dir.clone(),
+        };
+        let requests = UnixListener::bind(instance.socket_path()).unwrap();
+        let events = UnixListener::bind(dir.join(".socket2.sock")).unwrap();
+        let (turned_off, seen) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for conn in requests.incoming() {
+                let mut conn = conn.unwrap();
+                let mut buf = [0u8; 512];
+                let n = conn.read(&mut buf).unwrap();
+                let reply = match &buf[..n] {
+                    b"j/devices" => r#"{"keyboards": [{"name": "kbd"}]}"#,
+                    b"keyword device[kbd]:enabled 0" => {
+                        turned_off.send(()).unwrap();
+                        "ok"
+                    }
+                    b"stop" => return,
+                    other => panic!("{}", String::from_utf8_lossy(other)),
+                };
+                conn.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let off = Mutex::new(Off {
+            record: std::fs::File::create(dir.join("record")).unwrap(),
+            recorded: Vec::new(),
+            off: Vec::new(),
+        });
+        let reloads = instance.reloads().unwrap();
+        let (mut compositor, _) = events.accept().unwrap();
+        turn_off_new(&instance, &off).unwrap();
+        seen.try_recv().unwrap();
+        let (stop, stopped) = UnixStream::pair().unwrap();
+        let wait = Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            scope.spawn(|| keep_off(&instance, &off, &stopped, reloads));
+            compositor.write_all(b"configreloaded>>\n").unwrap();
+            let again = seen.recv_timeout(wait);
+            drop(compositor);
+            let reconnected = seen.recv_timeout(wait);
+            drop(stop);
+            again.expect("off again after a reload");
+            reconnected.expect("off again after a new connection");
+        });
+        assert_eq!(off.lock().unwrap().recorded, ["kbd"]);
         let _ = instance.request("stop");
         server.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

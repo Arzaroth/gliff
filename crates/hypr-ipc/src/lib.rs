@@ -243,6 +243,16 @@ impl Instance {
         Ok(names)
     }
 
+    /// Listen for config reloads, which undo `set_device_enabled`.
+    pub fn reloads(&self) -> std::io::Result<Reloads> {
+        let stream = UnixStream::connect(self.dir.join(".socket2.sock"))?;
+        stream.set_nonblocking(true)?;
+        Ok(Reloads {
+            stream,
+            line: Vec::new(),
+        })
+    }
+
     /// Let the input device `name` reach the compositor or not.
     pub fn set_device_enabled(&self, name: &str, enabled: bool) -> Result<()> {
         let keyword = format!("keyword device[{name}]:enabled {}", u8::from(enabled));
@@ -275,6 +285,45 @@ struct Devices {
 struct Device {
     /// Absent on tablet pads and tablet tools.
     name: Option<String>,
+}
+
+/// The compositor's event socket, read for config reloads only.
+#[derive(Debug)]
+pub struct Reloads {
+    stream: UnixStream,
+    line: Vec<u8>,
+}
+
+impl Reloads {
+    /// Whether the config was reloaded since the last call, without waiting.
+    /// An error means the connection is gone.
+    pub fn take(&mut self) -> std::io::Result<bool> {
+        let mut reloaded = false;
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = match self.stream.read(&mut buf) {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(reloaded),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            for &byte in &buf[..n] {
+                if byte == b'\n' {
+                    reloaded |= self.line.starts_with(b"configreloaded>>");
+                    self.line.clear();
+                } else {
+                    self.line.push(byte);
+                }
+            }
+        }
+    }
+}
+
+impl std::os::fd::AsFd for Reloads {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
 }
 
 /// Round a mode down until `scale` divides it into whole logical pixels.
@@ -532,6 +581,25 @@ mod tests {
             names,
             ["at-keyboard", "pen-tablet", "touchpad", "unknown-device"]
         );
+    }
+
+    #[test]
+    fn reloads_are_told_from_other_events() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut reloads = Reloads {
+            stream,
+            line: Vec::new(),
+        };
+        assert!(!reloads.take().unwrap());
+        peer.write_all(b"windowtitle>>configreloaded>>\nconfigre")
+            .unwrap();
+        assert!(!reloads.take().unwrap());
+        peer.write_all(b"loaded>>\nworkspace>>2\n").unwrap();
+        assert!(reloads.take().unwrap());
+        assert!(!reloads.take().unwrap());
+        drop(peer);
+        assert!(reloads.take().is_err());
     }
 
     #[test]

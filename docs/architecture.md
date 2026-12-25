@@ -255,7 +255,9 @@ Every crate with `unsafe` documents the safety requirements at each block.
   privacy mode if it cannot; the virtual keyboard and pointer that carry
   the session's input, and an input method's, stay on. It checks the
   devices every second, so one plugged in meanwhile goes off too, and one
-  that would not go off is tried again. Each device is appended to a
+  that would not go off is tried again. A config reload turns the devices
+  back on, so the server listens for `configreloaded` on Hyprland's event
+  socket and turns them off again at once. Each device is appended to a
   record in `$XDG_RUNTIME_DIR/gliff` before it goes off, and a lock on that
   record keeps privacy mode to one session per desktop. Devices do not go away with a connection, so a guard started
   with privacy mode, the server binary run with a hidden

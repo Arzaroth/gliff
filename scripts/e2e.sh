@@ -391,7 +391,8 @@ fields, pos = [], 0
 while len(fields) < 4:
     while data[pos:pos + 1].isspace(): pos += 1
     end = pos
-    while not data[end:end + 1].isspace(): end += 1
+    while end < len(data) and not data[end:end + 1].isspace(): end += 1
+    if end == pos: sys.exit("grim captured nothing")
     fields.append(data[pos:end]); pos = end
 pixels = data[pos + 1:]
 print(sum(pixels) // max(len(pixels), 1))'

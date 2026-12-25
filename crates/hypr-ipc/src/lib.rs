@@ -236,7 +236,7 @@ impl Instance {
         ]
         .into_iter()
         .flatten()
-        .map(|d| d.name)
+        .filter_map(|d| d.name)
         .collect();
         names.sort();
         names.dedup();
@@ -273,7 +273,8 @@ struct Devices {
 
 #[derive(Debug, Deserialize)]
 struct Device {
-    name: String,
+    /// Absent on tablet pads and tablet tools.
+    name: Option<String>,
 }
 
 /// Round a mode down until `scale` divides it into whole logical pixels.
@@ -514,7 +515,11 @@ mod tests {
             &[
                 r#"{"mice": [{"name": "touchpad"}, {"name": "unknown-device"}],
                  "keyboards": [{"name": "at-keyboard"}, {"name": "touchpad"}],
-                 "tablets": [], "switches": [{"name": "Lid Switch"}]}"#,
+                 "tablets": [
+                    {"type": "tabletPad", "belongsTo": {"name": "pen-tablet"}},
+                    {"name": "pen-tablet"},
+                    {"type": "tabletTool"}],
+                 "switches": [{"name": "Lid Switch"}]}"#,
             ],
             |i| {
                 names = i.input_devices()?;
@@ -523,7 +528,10 @@ mod tests {
         );
         assert!(result.is_ok());
         assert_eq!(commands, ["j/devices"]);
-        assert_eq!(names, ["at-keyboard", "touchpad", "unknown-device"]);
+        assert_eq!(
+            names,
+            ["at-keyboard", "pen-tablet", "touchpad", "unknown-device"]
+        );
     }
 
     #[test]

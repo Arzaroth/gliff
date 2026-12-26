@@ -309,6 +309,12 @@ where
             .features
             .iter()
             .any(|f| f == gliff_proto::FEATURE_OUTPUT_PREVIEWS);
+    let live_supported = previews_supported
+        && session
+            .caps
+            .features
+            .iter()
+            .any(|f| f == gliff_proto::FEATURE_LIVE_PREVIEWS);
     let mut previews = crate::preview::Previews::default();
     if outputs_supported {
         session.send_outputs();
@@ -327,11 +333,25 @@ where
                 }
                 Some(Inbound::Msg(ClientMsg::PreviewOutputs { request })) => {
                     if previews_supported {
-                        previews.replace(request, session.send_outputs());
+                        session.writer.clear_previews();
+                        previews.replace(request, session.send_outputs(), false);
+                    }
+                    ControlFlow::Continue(())
+                }
+                Some(Inbound::Msg(ClientMsg::WatchOutputs {request})) => {
+                    if live_supported {
+                        session.writer.clear_previews();
+                        if let Some(id) = request {
+                            previews.replace(id, session.send_outputs(), true);
+                        } else {
+                            previews.stop();
+                        }
                     }
                     ControlFlow::Continue(())
                 }
                 Some(Inbound::Msg(ClientMsg::SelectOutput { name })) => {
+                    previews.stop();
+                    session.writer.clear_previews();
                     if outputs_supported {
                         if let Some(rx) = session.select_output(&name)? {
                             cap_rx = rx;
@@ -382,7 +402,7 @@ where
                 }
                 ControlFlow::Continue(())
             }
-            (msg, pixels) = previews.next(&session.target) => {
+            (msg, pixels) = previews.next(&session.target), if session.writer.preview_ready() => {
                 session.writer.send(msg, vec![pixels]);
                 ControlFlow::Continue(())
             }
@@ -762,7 +782,8 @@ impl Session {
             // Handled by the session loop, which owns the capture channel.
             ClientMsg::ListOutputs
             | ClientMsg::SelectOutput { .. }
-            | ClientMsg::PreviewOutputs { .. } => {}
+            | ClientMsg::PreviewOutputs { .. }
+            | ClientMsg::WatchOutputs { .. } => {}
             ClientMsg::Hello { .. } => anyhow::bail!("unexpected second Hello"),
         }
         Ok(ControlFlow::Continue(()))

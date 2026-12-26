@@ -1,58 +1,95 @@
-use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::Result;
 use gliff_proto::{color::downscale_bgra, ServerMsg, PREVIEW_SIDE};
+use gliff_sw::{Encoder, EncoderSettings};
 use hypr_capture::{BgraImage, CaptureConfig, CaptureEvent, CaptureMode, Capturer, SizeLimit};
 use hypr_wl::Target;
-use tokio::task::JoinHandle;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 type Packet = (ServerMsg, Vec<u8>);
 
+const FPS: u32 = 4;
+const SIDE: usize = 192;
+
+struct Request {
+    id: u64,
+    names: Vec<String>,
+    live: bool,
+}
+
 #[derive(Default)]
 pub struct Previews {
-    request: u64,
-    pending: std::vec::IntoIter<String>,
-    running: Option<JoinHandle<Option<Packet>>>,
+    pending: Option<Request>,
+    workers: JoinSet<()>,
+    frames: Option<mpsc::Receiver<Packet>>,
 }
 
 impl Previews {
-    pub fn replace(&mut self, request: u64, names: Vec<String>) {
-        self.request = request;
-        self.pending = names.into_iter();
+    pub fn stop(&mut self) {
+        self.pending = None;
+        self.frames = None;
+    }
+
+    pub fn replace(&mut self, id: u64, names: Vec<String>, live: bool) {
+        self.stop();
+        self.pending = Some(Request { id, names, live });
     }
 
     pub async fn next(&mut self, target: &Target) -> Packet {
-        loop {
-            if let Some(task) = &mut self.running {
-                let result = task.await;
-                self.running = None;
-                if let Ok(Some(packet)) = result {
-                    if matches!(packet.0, ServerMsg::OutputPreview { request, .. } if request == self.request)
-                    {
-                        return packet;
-                    }
+        if self.pending.is_some() {
+            while self.workers.join_next().await.is_some() {}
+            let Request { id, names, live } = self.pending.take().unwrap();
+            let (tx, rx) = mpsc::channel(1);
+            self.frames = Some(rx);
+            if live {
+                for name in names {
+                    self.start(target.clone(), tx.clone(), id, vec![name], true);
                 }
+            } else {
+                self.start(target.clone(), tx, id, names, false);
             }
-            let Some(name) = self.pending.next() else {
-                return std::future::pending().await;
-            };
-            let target = target.clone();
-            let request = self.request;
-            self.running = Some(tokio::task::spawn_blocking(move || {
-                match capture(target, &name) {
-                    Ok(image) => Some(thumbnail(request, name, image)),
-                    Err(e) => {
-                        tracing::debug!(output = name, error = %e, "no screen preview");
-                        None
+        }
+        if let Some(rx) = &mut self.frames {
+            if let Some(packet) = rx.recv().await {
+                return packet;
+            }
+            self.frames = None;
+        }
+        std::future::pending().await
+    }
+
+    fn start(
+        &mut self,
+        target: Target,
+        tx: mpsc::Sender<Packet>,
+        id: u64,
+        names: Vec<String>,
+        live: bool,
+    ) {
+        self.workers.spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(async {
+                for name in names {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => break,
+                        result = capture(&target, &name, id, live, &tx) => {
+                            if let Err(e) = result {
+                                tracing::debug!(output = name, error = %e, "no screen preview");
+                            }
+                        }
                     }
                 }
-            }));
-        }
+            })
+        });
     }
 }
 
-fn open_capture(target: Target, name: &str) -> Result<(Capturer, mpsc::Receiver<CaptureEvent>)> {
+fn open_capture(
+    target: Target,
+    name: &str,
+) -> Result<(Capturer, mpsc::UnboundedReceiver<CaptureEvent>)> {
     let mut config = CaptureConfig::new(name);
     config.target = target;
     config.mode = CaptureMode::Shm;
@@ -62,7 +99,7 @@ fn open_capture(target: Target, name: &str) -> Result<(Capturer, mpsc::Receiver<
         side: 8192,
         pixels: 7680 * 4320,
     });
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::unbounded_channel();
     let capturer = Capturer::start(
         config,
         Box::new(move |event| {
@@ -77,21 +114,99 @@ fn open_capture(target: Target, name: &str) -> Result<(Capturer, mpsc::Receiver<
     Ok((capturer, rx))
 }
 
-fn capture(target: Target, name: &str) -> Result<BgraImage> {
-    let (capturer, rx) = open_capture(target, name)?;
-    capturer.request_frame()?;
-    let event = match rx.recv_timeout(Duration::from_millis(250)) {
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            capturer.recapture()?;
-            rx.recv_timeout(Duration::from_millis(500))?
+async fn capture(
+    target: &Target,
+    name: &str,
+    request: u64,
+    live: bool,
+    tx: &mpsc::Sender<Packet>,
+) -> Result<()> {
+    let (capturer, mut rx) = open_capture(target.clone(), name)?;
+    let mut video = Video::default();
+    let mut first = true;
+    loop {
+        capturer.request_frame()?;
+        let event = if first {
+            first = false;
+            match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+                Ok(event) => event,
+                Err(_) => {
+                    capturer.recapture()?;
+                    tokio::time::timeout(Duration::from_millis(500), rx.recv()).await?
+                }
+            }
+        } else {
+            rx.recv().await
+        };
+        let Some(CaptureEvent::Frame(frame)) = event else {
+            anyhow::bail!("preview capture stopped");
+        };
+        let next = tokio::time::Instant::now() + Duration::from_millis(1000 / FPS as u64);
+        anyhow::ensure!(frame.extent().0 >= 2 && frame.extent().1 >= 2);
+        let image = frame.read_bgra()?;
+        drop(frame);
+        if !live {
+            let _ = tx.send(thumbnail(request, name.into(), image)).await;
+            return Ok(());
         }
-        other => other?,
-    };
-    let CaptureEvent::Frame(frame) = event else {
-        anyhow::bail!("preview capture stopped");
-    };
-    anyhow::ensure!(frame.extent().0 > 0 && frame.extent().1 > 0);
-    Ok(frame.read_bgra()?)
+        if let Some(packet) = video.encode(request, name, image)? {
+            if tx.send(packet).await.is_err() {
+                return Ok(());
+            }
+        }
+        tokio::time::sleep_until(next).await;
+    }
+}
+
+#[derive(Default)]
+struct Video {
+    encoder: Option<Encoder>,
+    previous: Vec<u8>,
+}
+
+impl Video {
+    fn encode(&mut self, request: u64, name: &str, image: BgraImage) -> Result<Option<Packet>> {
+        let (w, h) = (image.width, image.height);
+        let longest = w.max(h);
+        let fit = |n| ((n * longest.min(SIDE) / longest) as u32 & !1).max(16);
+        let (width, height) = (fit(w), fit(h));
+        let pixels = downscale_bgra(&image.pixels, w, h, width as usize, height as usize);
+        let changed_size = self
+            .encoder
+            .as_ref()
+            .is_none_or(|enc| (enc.settings().width, enc.settings().height) != (width, height));
+        if changed_size {
+            self.encoder = Some(Encoder::new(
+                EncoderSettings {
+                    width,
+                    height,
+                    bitrate: 72_000,
+                    framerate: FPS,
+                },
+                false,
+            )?);
+        } else if self.previous == pixels {
+            return Ok(None);
+        }
+        let data = self
+            .encoder
+            .as_mut()
+            .unwrap()
+            .encode_bgra(&pixels, changed_size)?
+            .main;
+        anyhow::ensure!(data.len() <= gliff_proto::MAX_PREVIEW_BYTES as usize);
+        self.previous = pixels;
+        Ok(Some((
+            ServerMsg::PreviewFrame {
+                request,
+                name: name.into(),
+                width,
+                height,
+                data_len: data.len() as u32,
+            },
+            data,
+        )))
+    }
 }
 
 fn thumbnail(request: u64, name: String, image: BgraImage) -> Packet {

@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 #[derive(Default)]
 struct Queue {
     packets: VecDeque<(ServerMsg, Vec<Vec<u8>>)>,
+    preview: Option<(ServerMsg, Vec<Vec<u8>>)>,
 }
 
 impl Queue {
@@ -47,6 +48,11 @@ impl Queue {
                     keep
                 });
             }
+            ServerMsg::PreviewFrame { .. } => {
+                debug_assert!(self.preview.is_none());
+                self.preview = Some((msg, payloads));
+                return;
+            }
             ServerMsg::OutputPreview { name, request, .. } => self.packets.retain(|(queued, _)| {
                 !matches!(queued, ServerMsg::OutputPreview { name: old, request: id, .. } if old == name || id != request)
             }),
@@ -72,6 +78,14 @@ impl Queue {
             _ => unreachable!("unsupported queued server message"),
         }
         self.packets.push_back((msg, payloads));
+    }
+
+    fn pop(&mut self) -> Option<(ServerMsg, Vec<Vec<u8>>)> {
+        self.packets.pop_front().or_else(|| self.preview.take())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.packets.is_empty() && self.preview.is_none()
     }
 }
 
@@ -101,7 +115,7 @@ impl Writer {
             let writing = writing.clone();
             tokio::task::spawn_local(async move {
                 loop {
-                    let packet = queue.borrow_mut().packets.pop_front();
+                    let packet = queue.borrow_mut().pop();
                     let Some((msg, payloads)) = packet else {
                         notify.notified().await;
                         continue;
@@ -142,6 +156,18 @@ impl Writer {
         self.notify.notify_one();
     }
 
+    pub fn preview_ready(&self) -> bool {
+        self.queue.borrow().preview.is_none()
+    }
+
+    pub fn clear_previews(&self) {
+        let mut queue = self.queue.borrow_mut();
+        queue.preview = None;
+        queue
+            .packets
+            .retain(|(msg, _)| !matches!(msg, ServerMsg::OutputPreview { .. }));
+    }
+
     /// True when no video frame is waiting to be written.
     pub fn video_ready(&self) -> bool {
         self.queue.borrow().video_ready()
@@ -156,7 +182,7 @@ impl Writer {
         timeout: Duration,
     ) -> bool {
         let written = async {
-            while !self.queue.borrow().packets.is_empty() || self.writing.get() {
+            while !self.queue.borrow().is_empty() || self.writing.get() {
                 if !matches!(reports.recv().await, Some(Ok(_))) {
                     return false;
                 }

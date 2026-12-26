@@ -39,6 +39,7 @@ pub const FEATURES: &[&str] = &[
     FEATURE_CLIENT_REPEAT,
     FEATURE_OUTPUTS,
     FEATURE_OUTPUT_PREVIEWS,
+    FEATURE_LIVE_PREVIEWS,
 ];
 
 /// The client sends `ClientMsg::Locks`.
@@ -55,6 +56,8 @@ pub const FEATURE_CLIENT_REPEAT: &str = "client-repeat";
 pub const FEATURE_OUTPUTS: &str = "outputs";
 
 pub const FEATURE_OUTPUT_PREVIEWS: &str = "output-previews";
+pub const FEATURE_LIVE_PREVIEWS: &str = "live-previews";
+pub const MAX_PREVIEW_BYTES: u32 = 64 * 1024;
 pub const PREVIEW_SIDE: u32 = 256;
 
 pub fn features() -> Vec<String> {
@@ -363,6 +366,12 @@ pub enum ClientMsg {
         #[n(0)]
         request: u64,
     },
+    /// Subscribe for this picker opening, or stop with None.
+    #[n(28)]
+    WatchOutputs {
+        #[n(0)]
+        request: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Encode, Decode)]
@@ -552,6 +561,20 @@ pub enum ServerMsg {
         width: u32,
         #[n(3)]
         height: u32,
+    },
+    /// One H.264 Baseline access unit per output, starting with a keyframe.
+    #[n(20)]
+    PreviewFrame {
+        #[n(0)]
+        request: u64,
+        #[n(1)]
+        name: String,
+        #[n(2)]
+        width: u32,
+        #[n(3)]
+        height: u32,
+        #[n(4)]
+        data_len: u32,
     },
 }
 

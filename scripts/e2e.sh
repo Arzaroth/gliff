@@ -393,6 +393,14 @@ if command -v foot >/dev/null; then
         start_app "foot -T 'e2e app' sleep 600"
         wait_recv "APP-TITLE: e2e app" "$applog" || fail "remote app: no title ($(tail -3 "$applog" | tr '\n' ' '))"
     }
+    app_shown() { hyprctl monitors -j | python3 -c "import sys,json; sys.exit(not any(m['name'].startswith('gliff-') and m['activeWorkspace']['name'].startswith('gliff-app-') for m in json.load(sys.stdin)))"; }
+    hyprctl eval 'hl.window_rule({ name = "e2e-unfocused", match = { title = "e2e app" }, no_initial_focus = true })' >/dev/null
+    run_app
+    app_shown || fail "remote app: a window opened without the focus is not on the private screen"
+    hyprctl eval 'hl.window_rule({ name = "e2e-unfocused", enabled = false })' >/dev/null
+    kill "$apcp"
+    for _ in $(seq 1 30); do [ "$(app_windows)" = 0 ] && break; sleep 0.2; done
+    kill "$apsp" 2>/dev/null; sleep 1
     run_app
     read -r appaddr appfull < <(hyprctl clients -j | python3 -c "import sys,json; c=next(c for c in json.load(sys.stdin) if c['workspace']['name'].startswith('gliff-app-')); print(c['address'], c['fullscreen'])")
     [ "$appfull" != 0 ] || fail "remote app: the window is not fullscreen on its screen"

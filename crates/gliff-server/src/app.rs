@@ -123,6 +123,11 @@ impl App {
         instance
             .bare_workspace_on(&app.workspace, output)
             .context("pin the app's workspace to the private screen")?;
+        // Hyprland does not switch to the workspace of a window that opens
+        // without the focus, as one that asked for activation early does.
+        instance
+            .show_workspace(&app.workspace)
+            .context("show the app's workspace")?;
         instance
             .exec_on_workspace(&app.workspace, command)
             .context("start the app")?;

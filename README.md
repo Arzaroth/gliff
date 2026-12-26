@@ -91,11 +91,14 @@ When mirroring, open the screen button in the header to choose another
 monitor without reconnecting. The check marks the monitor you are viewing.
 “Focused” marks the one that has focus on the remote computer.
 
-Opening the picker requests a snapshot of **every awake remote monitor**,
-including those you are not viewing. Close the picker to discard the images.
-Reopen it to refresh them and find newly connected monitors. You can still
-pick a monitor by name when a snapshot is unavailable. Older servers with
-screen selection show a text list. Private sessions have no screen picker.
+Opening the picker shows live previews of **every awake remote monitor**,
+including those you are not viewing. Each preview updates up to four times
+a second. Closing the picker stops the streams and discards the images.
+Reopen it to find newly connected monitors.
+
+You can still select a monitor by name when a preview is unavailable.
+Older servers show snapshots or a text list, depending on their capabilities.
+Private sessions have no screen picker.
 
 Every machine you connect to gets a tab in the title bar. Click a tab to
 connect to that machine, or to switch to it: each connection keeps running

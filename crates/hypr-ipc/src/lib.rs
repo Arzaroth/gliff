@@ -177,8 +177,17 @@ impl Instance {
         }
     }
 
+    /// Show the named workspace `workspace` on its monitor and focus it.
+    pub fn show_workspace(&self, workspace: &str) -> Result<()> {
+        self.dispatcher(
+            &format!("workspace name:{workspace}"),
+            &format!("hl.dsp.focus({{ workspace = \"name:{workspace}\" }})"),
+            || true,
+        )
+    }
+
     /// Start `command` through the compositor's shell onto the named
-    /// workspace `workspace`, which takes the focus. Its first window opens
+    /// workspace `workspace`. Its first window opens
     /// fullscreen and opaque, hiding any bar on that monitor.
     pub fn exec_on_workspace(&self, workspace: &str, command: &str) -> Result<()> {
         match self.dispatch(&format!(
@@ -619,6 +628,20 @@ mod tests {
             [
                 r#"dispatch exec [workspace name:gliff-app-7; fullscreen; opaque] foot -T "a b""#,
                 r#"eval hl.exec_cmd("foot -T \"a b\"", { workspace = "name:gliff-app-7", fullscreen = true, opaque = true })"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_workspace_is_shown_by_name() {
+        let (result, commands) =
+            against_socket(&[LUA_DISPATCH, "ok"], |i| i.show_workspace("gliff-app-7"));
+        assert!(result.is_ok());
+        assert_eq!(
+            commands,
+            [
+                "dispatch workspace name:gliff-app-7",
+                r#"dispatch hl.dsp.focus({ workspace = "name:gliff-app-7" })"#,
             ]
         );
     }

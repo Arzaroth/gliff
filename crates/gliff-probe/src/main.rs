@@ -602,7 +602,7 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
         let caps = ClientCaps { codecs: vec![Codec::H264], max_width: 1280, max_height: 720, chroma: vec![ChromaMode::Dual420, ChromaMode::Single420], features: gliff_proto::features() };
         writer.write_msg(&ClientMsg::Hello { version: gliff_proto::PROTOCOL_VERSION, keymap: String::new(), caps }).await?;
         let ack = reader.read_msg::<ServerMsg>().await?;
-        let ServerMsg::HelloAck { session, outputs, .. } = ack else { bail!("expected HelloAck, got {ack:?}") };
+        let ServerMsg::HelloAck { session, outputs, features, .. } = ack else { bail!("expected HelloAck, got {ack:?}") };
         eprintln!("  HelloAck: headless={} output={} ({} outputs)", session.headless, session.output, outputs.len());
         // A Ping may arrive before the StreamConfig; answer it right away.
         let (mut w, mut h, mut chroma) = loop {
@@ -693,6 +693,18 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
             eprintln!("CLIP-RECV-FILES: {} entries", files.len());
             Ok(None)
         }
+        if std::env::var_os("GLIFF_PREVIEW_OUTPUTS").is_some() {
+            anyhow::ensure!(features.iter().any(|f| f == gliff_proto::FEATURE_OUTPUT_PREVIEWS));
+            writer.write_msg(&ClientMsg::PreviewOutputs { request: 42 }).await?;
+        }
+        let live = std::env::var_os("GLIFF_LIVE_PREVIEWS").is_some();
+        let mut previews = std::collections::BTreeMap::new();
+        let mut stopping = false;
+        let started = std::time::Instant::now();
+        if live {
+            anyhow::ensure!(features.iter().any(|f| f == gliff_proto::FEATURE_LIVE_PREVIEWS));
+            writer.write_msg(&ClientMsg::WatchOutputs {request: Some(43)}).await?;
+        }
         let mut select_poll = tokio::time::interval(Duration::from_millis(100));
         while got < frames {
             let msg = tokio::select! {
@@ -759,6 +771,31 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                     scaled = if session.headless { scale_milli == 2000 } else { w <= 800 && h <= 600 && scale_milli < 1000 };
                 }
                 ServerMsg::CursorShape { argb_len, .. } => { let _ = reader.read_payload(argb_len).await?; }
+                ServerMsg::PreviewFrame { request, name, width, height, data_len } => {
+                    let sides = 2..=gliff_proto::PREVIEW_SIDE;
+                    anyhow::ensure!(live && request == 43 && sides.contains(&width) && sides.contains(&height));
+                    anyhow::ensure!((1..=gliff_proto::MAX_PREVIEW_BYTES).contains(&data_len));
+                    let data = reader.read_payload(data_len).await?;
+                    let (decoder, count) = match previews.entry(name.clone()) {
+                        std::collections::btree_map::Entry::Vacant(e) => e.insert((gliff_sw::Decoder::new(false, width, height)?, 0)),
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    };
+                    anyhow::ensure!(decoder.decode(&data, &[])?.is_some());
+                    *count += 1;
+                    eprintln!("LIVE: {name} {width}x{height} {count} {data_len} {}",started.elapsed().as_millis());
+                    if !stopping && previews.len() >= 2 && previews.values().any(|(_, n)| *n >= 6) {
+                        stopping = true;
+                        writer.write_msg(&ClientMsg::WatchOutputs {request:None}).await?;
+                        writer.write_msg(&ClientMsg::Ping {t:43}).await?;
+                    }
+                }
+                ServerMsg::Pong { t:43, .. } if stopping => eprintln!("PREVIEWS STOPPED"),
+                ServerMsg::OutputPreview { request, name, width, height } => {
+                    let sides = 1..=gliff_proto::PREVIEW_SIDE;
+                    anyhow::ensure!(request == 42 && sides.contains(&width) && sides.contains(&height));
+                    reader.read_payload(width * height * 3).await?;
+                    eprintln!("PREVIEW: {name} {width}x{height}");
+                }
                 ServerMsg::Outputs { outputs, current, selectable } => {
                     let names: Vec<&str> = outputs.iter().map(|o| o.name.as_str()).collect();
                     eprintln!("OUTPUTS: current={current} selectable={selectable} screens={}", names.join(","));

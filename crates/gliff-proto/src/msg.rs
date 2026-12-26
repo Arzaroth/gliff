@@ -34,7 +34,13 @@ pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_CLIENT_REPEAT, FEATURE_OUTPUTS];
+pub const FEATURES: &[&str] = &[
+    FEATURE_LOCK_STATE,
+    FEATURE_CLIENT_REPEAT,
+    FEATURE_OUTPUTS,
+    FEATURE_OUTPUT_PREVIEWS,
+    FEATURE_LIVE_PREVIEWS,
+];
 
 /// The client sends `ClientMsg::Locks`.
 pub const FEATURE_LOCK_STATE: &str = "lock-state";
@@ -48,6 +54,11 @@ pub const FEATURE_CLIENT_REPEAT: &str = "client-repeat";
 /// Choosing the mirrored screen during a session: `ClientMsg::ListOutputs`
 /// and `SelectOutput`, answered with `ServerMsg::Outputs`.
 pub const FEATURE_OUTPUTS: &str = "outputs";
+
+pub const FEATURE_OUTPUT_PREVIEWS: &str = "output-previews";
+pub const FEATURE_LIVE_PREVIEWS: &str = "live-previews";
+pub const MAX_PREVIEW_BYTES: u32 = 64 * 1024;
+pub const PREVIEW_SIDE: u32 = 256;
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
@@ -179,6 +190,14 @@ pub struct OutputInfo {
     pub height: u32,
     #[n(3)]
     pub scale_milli: u32,
+    /// Top-left corner in the remote's logical layout, when the server
+    /// knows it.
+    #[n(4)]
+    pub x: Option<i32>,
+    #[n(5)]
+    pub y: Option<i32>,
+    #[n(6)]
+    pub focused: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -340,6 +359,18 @@ pub enum ClientMsg {
     SelectOutput {
         #[n(0)]
         name: String,
+    },
+    /// Like ListOutputs, with one snapshot per rendering screen for this opening.
+    #[n(27)]
+    PreviewOutputs {
+        #[n(0)]
+        request: u64,
+    },
+    /// Subscribe for this picker opening, or stop with None.
+    #[n(28)]
+    WatchOutputs {
+        #[n(0)]
+        request: Option<u64>,
     },
 }
 
@@ -518,6 +549,32 @@ pub enum ServerMsg {
         current: String,
         #[n(2)]
         selectable: bool,
+    },
+    /// Packed RGB8 payload, width × height × 3 bytes. Both sides are in 1..=PREVIEW_SIDE.
+    #[n(19)]
+    OutputPreview {
+        #[n(0)]
+        request: u64,
+        #[n(1)]
+        name: String,
+        #[n(2)]
+        width: u32,
+        #[n(3)]
+        height: u32,
+    },
+    /// One H.264 Baseline access unit per output, starting with a keyframe.
+    #[n(20)]
+    PreviewFrame {
+        #[n(0)]
+        request: u64,
+        #[n(1)]
+        name: String,
+        #[n(2)]
+        width: u32,
+        #[n(3)]
+        height: u32,
+        #[n(4)]
+        data_len: u32,
     },
 }
 
@@ -787,6 +844,9 @@ mod tests {
             ),
             (ClientMsg::RequestKeyframe, "820780"),
             (ClientMsg::ListOutputs, "821580"),
+            (ClientMsg::PreviewOutputs { request: 1 }, "82181b8101"),
+            (ClientMsg::WatchOutputs { request: Some(1) }, "82181c8101"),
+            (ClientMsg::WatchOutputs { request: None }, "82181c80"),
             (
                 ClientMsg::SelectOutput {
                     name: "DP-1".into(),
@@ -810,6 +870,9 @@ mod tests {
                         width: 1920,
                         height: 1080,
                         scale_milli: 1000,
+                        x: None,
+                        y: None,
+                        focused: None,
                     }],
                     features: vec![],
                 },
@@ -847,6 +910,25 @@ mod tests {
                 },
                 "8202860102f5818400000a0a18641832",
             ),
+            (
+                ServerMsg::OutputPreview {
+                    request: 1,
+                    name: "DP-1".into(),
+                    width: 256,
+                    height: 144,
+                },
+                "821384016444502d311901001890",
+            ),
+            (
+                ServerMsg::PreviewFrame {
+                    request: 1,
+                    name: "DP-1".into(),
+                    width: 192,
+                    height: 108,
+                    data_len: 100,
+                },
+                "821485016444502d3118c0186c1864",
+            ),
             (ServerMsg::error(ERROR_VERSION, "m"), "82098301616d01"),
             (
                 ServerMsg::error(ERROR_ENDED_BY_HOST, "m"),
@@ -859,6 +941,9 @@ mod tests {
                         width: 2560,
                         height: 1440,
                         scale_milli: 1000,
+                        x: None,
+                        y: None,
+                        focused: None,
                     }],
                     current: "DP-1".into(),
                     selectable: true,

@@ -10,6 +10,7 @@ mod clipboard_ui;
 mod keymap;
 mod net;
 mod paintable;
+mod previews;
 mod recent;
 mod theme;
 
@@ -141,7 +142,8 @@ struct App {
     view_scale: Cell<f64>,
     /// Picks the remote screen the shown session mirrors.
     screen_btn: gtk::MenuButton,
-    screen_list: gtk::Box,
+    screen_list: gtk::Grid,
+    previews: previews::Previews,
     /// Evdev codes currently held on the remote, so they can all be released
     /// when the keyboard is handed back to the local compositor.
     pressed_keys: RefCell<BTreeSet<u32>>,
@@ -183,6 +185,7 @@ struct Session {
     outputs: RefCell<Vec<gliff_proto::OutputInfo>>,
     current_output: RefCell<String>,
     outputs_selectable: Cell<bool>,
+    output_previews: Cell<bool>,
     /// The server streams a dedicated headless output: its frames carry the
     /// compositor-drawn cursor, so the local pointer is hidden over the video.
     headless: Cell<bool>,
@@ -232,6 +235,7 @@ impl Session {
             outputs: RefCell::new(Vec::new()),
             current_output: RefCell::new(String::new()),
             outputs_selectable: Cell::new(false),
+            output_previews: Cell::new(false),
             headless: Cell::new(false),
             stream_size: Cell::new((0, 0)),
             stream_view: Cell::new((0, 0)),
@@ -350,14 +354,26 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         .icon_name("utilities-system-monitor-symbolic")
         .tooltip_text("Show stats")
         .build();
-    let screen_list = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(2)
+    let screen_list = gtk::Grid::builder()
+        .row_spacing(2)
+        .column_spacing(4)
+        .build();
+    let screens = gtk::ScrolledWindow::builder()
+        .child(&screen_list)
+        .propagate_natural_width(true)
+        .propagate_natural_height(true)
+        .max_content_width(820)
+        .max_content_height(560)
         .build();
     let screen_btn = gtk::MenuButton::builder()
         .icon_name("video-display-symbolic")
         .tooltip_text("Choose the remote screen")
-        .popover(&gtk::Popover::builder().child(&screen_list).build())
+        .popover(
+            &gtk::Popover::builder()
+                .halign(gtk::Align::End)
+                .child(&screens)
+                .build(),
+        )
         .visible(false)
         .build();
     let tabs = gtk::Box::builder().spacing(6).build();
@@ -473,6 +489,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         view_scale: Cell::new(1.0),
         screen_btn: screen_btn.clone(),
         screen_list,
+        previews: previews::Previews::default(),
         pressed_keys: RefCell::new(BTreeSet::new()),
         released: Cell::new(false),
         config_path: Config::default_path(),
@@ -833,7 +850,6 @@ fn tab_names(ui: &App) -> Vec<String> {
 /// tab is dragged, which would replace the tab under the drag; its end
 /// rebuilds them.
 fn refresh_tabs(ui: &Rc<App>) {
-    refresh_screens(ui);
     if ui.dragged_tab.borrow().is_some() {
         return;
     }
@@ -1169,6 +1185,7 @@ fn open_session(ui: &Rc<App>, endpoint: Endpoint) {
 fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     if !is_active(ui, s) {
         release_pressed_keys(ui);
+        ui.screen_btn.popdown();
         let previous = ui.active.replace(Some(s.clone()));
         send_locks(ui, s);
         move_local_offer(
@@ -1189,6 +1206,7 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
     // shown.
     request_resize(ui);
     request_zoom(ui);
+    refresh_screens(ui);
     refresh_tabs(ui);
     sync_capture(ui);
 }
@@ -1203,6 +1221,7 @@ fn show_nothing(ui: &Rc<App>) {
     ui.stats.set_text("");
     ui.frame.clear();
     ui.video.set_cursor(None);
+    refresh_screens(ui);
     refresh_tabs(ui);
     sync_capture(ui);
 }
@@ -1419,9 +1438,12 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
     s.server_view.set((0, 0));
     s.cursor.borrow_mut().take();
     s.outputs.borrow_mut().clear();
+    s.outputs_selectable.set(false);
+    s.output_previews.set(false);
     ui.transfers.clear_connection(s.conn.get());
     set_stats(ui, s, "");
     if is_active(ui, s) {
+        refresh_screens(ui);
         ui.frame.clear();
         ui.video.set_cursor(None);
     }
@@ -1783,12 +1805,43 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     outputs,
                     current,
                     selectable,
+                    previews,
                 } => {
+                    if s.output_previews.get() == previews
+                        && s.outputs_selectable.get() == selectable
+                        && *s.outputs.borrow() == outputs
+                        && *s.current_output.borrow() == current
+                    {
+                        continue;
+                    }
+                    s.output_previews.set(previews);
                     *s.outputs.borrow_mut() = outputs;
                     *s.current_output.borrow_mut() = current;
                     s.outputs_selectable.set(selectable);
                     if is_active(&ui, &s) {
                         refresh_screens(&ui);
+                    }
+                }
+                Status::LivePreview {
+                    request,
+                    name,
+                    latest,
+                } => {
+                    if let Some(frame) = latest.take() {
+                        if is_active(&ui, &s) && ui.screen_btn.is_active() {
+                            ui.previews.show_live(request, &name, frame);
+                        }
+                    }
+                }
+                Status::OutputPreview {
+                    request,
+                    name,
+                    width,
+                    height,
+                    rgb,
+                } => {
+                    if is_active(&ui, &s) && ui.screen_btn.is_active() {
+                        ui.previews.show(request, &name, width, height, rgb);
                     }
                 }
                 Status::Closed => {
@@ -2624,11 +2677,32 @@ fn install_screen_menu(ui: &Rc<App>) {
         .screen_btn
         .popover()
         .expect("the screen menu has a popover");
+    let owner = Rc::new(Cell::new(std::rc::Weak::new()));
+    let opened = owner.clone();
     popover.connect_show(move |_| {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        send(&ui, ClientMsg::ListOutputs);
+        if let Some(s) = active(&ui).filter(|s| s.output_previews.get()) {
+            opened.set(Rc::downgrade(&s));
+            send_to(
+                &s,
+                ClientMsg::WatchOutputs {
+                    request: Some(ui.previews.begin()),
+                },
+            );
+        } else {
+            send(&ui, ClientMsg::ListOutputs);
+        }
+    });
+    let weak = Rc::downgrade(ui);
+    popover.connect_hide(move |_| {
+        if let Some(s) = owner.take().upgrade() {
+            send_to(&s, ClientMsg::WatchOutputs { request: None });
+        }
+        if let Some(ui) = weak.upgrade() {
+            ui.previews.clear();
+        }
     });
 }
 /// Show the screen menu whenever the shown session can switch, even with
@@ -2641,6 +2715,7 @@ fn refresh_screens(ui: &Rc<App>) {
         .map(|s| s.outputs.borrow().clone())
         .unwrap_or_default();
     ui.screen_btn.set_visible(shown.is_some());
+    ui.previews.reset();
     while let Some(child) = ui.screen_list.first_child() {
         ui.screen_list.remove(&child);
     }
@@ -2648,16 +2723,30 @@ fn refresh_screens(ui: &Rc<App>) {
         return;
     };
     let current = s.current_output.borrow().clone();
-    for output in outputs {
-        let row = gtk::Box::builder().spacing(8).build();
-        let check = gtk::Image::from_icon_name("object-select-symbolic");
-        check.set_opacity(if output.name == current { 1.0 } else { 0.0 });
-        row.append(&check);
-        row.append(&gtk::Label::new(Some(&format!(
-            "{}  {}×{}",
-            output.name, output.width, output.height
-        ))));
-        let button = gtk::Button::builder().child(&row).has_frame(false).build();
+    let previews = s.output_previews.get();
+    let positions = if previews {
+        previews::layout(&outputs)
+    } else {
+        (0..outputs.len() as i32).map(|i| (0, i)).collect()
+    };
+    for (output, (x, y)) in outputs.into_iter().zip(positions) {
+        let row = if previews {
+            ui.previews.tile(&output, output.name == current)
+        } else {
+            let row = gtk::Box::builder().spacing(8).build();
+            let check = gtk::Image::from_icon_name("object-select-symbolic");
+            check.set_opacity(if output.name == current { 1.0 } else { 0.0 });
+            row.append(&check);
+            row.append(&gtk::Label::new(Some(&format!(
+                "{}  {}×{}",
+                output.name, output.width, output.height
+            ))));
+            row
+        };
+        let button = gtk::Button::builder()
+            .child(&row)
+            .has_frame(previews && output.name == current)
+            .build();
         let weak = Rc::downgrade(ui);
         let name = output.name.clone();
         button.connect_clicked(move |_| {
@@ -2667,7 +2756,7 @@ fn refresh_screens(ui: &Rc<App>) {
             ui.screen_btn.popdown();
             send(&ui, ClientMsg::SelectOutput { name: name.clone() });
         });
-        ui.screen_list.append(&button);
+        ui.screen_list.attach(&button, x, y, 1, 1);
     }
 }
 

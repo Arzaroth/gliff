@@ -288,6 +288,30 @@ Every crate with `unsafe` documents the safety requirements at each block.
   start. The writer keeps only the newest queued `Outputs`. A headless
   session lists only its own screen and refuses to switch.
 
+- **Screen previews.** With `outputs`, `output-previews` and `live-previews`
+  negotiated, opening the picker sends `WatchOutputs` with a new request
+  number. The server replies with `Outputs` first. Logical coordinates and
+  focus in `OutputInfo` let the picker arrange buttons and mark focus
+  independently of the mirrored screen. Private sessions ignore requests.
+
+  Each awake monitor has a wl_shm capture and a software H.264 Baseline
+  encoder. The worker samples at most four times a second, scales to at
+  most 192 pixels on the longest side and skips unchanged thumbnails.
+  The target is 72 kbit/s per monitor. A `PreviewFrame` names the request,
+  monitor, dimensions and payload length. Its payload is one access unit
+  of at most 64 KiB. Preview frames share the session transport. A bounded
+  channel and a single low-priority writer slot keep encoded frames in
+  order. The client decodes each monitor separately and gives GTK only
+  the newest pending image.
+
+  Closing the picker sends `WatchOutputs` without a request number.
+  Closing, switching monitors or replacing a subscription cancels capture
+  and clears queued previews. The client drops textures on close and
+  ignores frames from earlier openings. An unavailable monitor remains
+  selectable by name. Peers with only `output-previews` and `outputs` use
+  `PreviewOutputs` for one packed RGB8 `OutputPreview` per awake monitor
+  (up to 256 pixels per side). Peers with only `outputs` use `ListOutputs`.
+
 ## Measurements
 
 On an AMD Radeon RX 7600 (RADV for compute, radeonsi for the codec, Mesa

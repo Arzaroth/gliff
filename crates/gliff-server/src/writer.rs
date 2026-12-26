@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 #[derive(Default)]
 struct Queue {
     packets: VecDeque<(ServerMsg, Vec<Vec<u8>>)>,
+    preview: Option<(ServerMsg, Vec<Vec<u8>>)>,
 }
 
 impl Queue {
@@ -47,6 +48,14 @@ impl Queue {
                     keep
                 });
             }
+            ServerMsg::PreviewFrame { .. } => {
+                debug_assert!(self.preview.is_none());
+                self.preview = Some((msg, payloads));
+                return;
+            }
+            ServerMsg::OutputPreview { name, request, .. } => self.packets.retain(|(queued, _)| {
+                !matches!(queued, ServerMsg::OutputPreview { name: old, request: id, .. } if old == name || id != request)
+            }),
             ServerMsg::CursorShape { .. } => self.packets.retain(|(msg, _)| {
                 !matches!(
                     msg,
@@ -69,6 +78,14 @@ impl Queue {
             _ => unreachable!("unsupported queued server message"),
         }
         self.packets.push_back((msg, payloads));
+    }
+
+    fn pop(&mut self) -> Option<(ServerMsg, Vec<Vec<u8>>)> {
+        self.packets.pop_front().or_else(|| self.preview.take())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.packets.is_empty() && self.preview.is_none()
     }
 }
 
@@ -98,7 +115,7 @@ impl Writer {
             let writing = writing.clone();
             tokio::task::spawn_local(async move {
                 loop {
-                    let packet = queue.borrow_mut().packets.pop_front();
+                    let packet = queue.borrow_mut().pop();
                     let Some((msg, payloads)) = packet else {
                         notify.notified().await;
                         continue;
@@ -139,6 +156,18 @@ impl Writer {
         self.notify.notify_one();
     }
 
+    pub fn preview_ready(&self) -> bool {
+        self.queue.borrow().preview.is_none()
+    }
+
+    pub fn clear_previews(&self) {
+        let mut queue = self.queue.borrow_mut();
+        queue.preview = None;
+        queue
+            .packets
+            .retain(|(msg, _)| !matches!(msg, ServerMsg::OutputPreview { .. }));
+    }
+
     /// True when no video frame is waiting to be written.
     pub fn video_ready(&self) -> bool {
         self.queue.borrow().video_ready()
@@ -153,7 +182,7 @@ impl Writer {
         timeout: Duration,
     ) -> bool {
         let written = async {
-            while !self.queue.borrow().packets.is_empty() || self.writing.get() {
+            while !self.queue.borrow().is_empty() || self.writing.get() {
                 if !matches!(reports.recv().await, Some(Ok(_))) {
                     return false;
                 }
@@ -263,6 +292,39 @@ mod tests {
             ServerMsg::StreamConfig { width: 1799, .. }
         ));
         assert!(!queue.video_ready());
+    }
+
+    #[test]
+    fn previews_only_queue_once_per_screen_for_the_latest_opening() {
+        let mut queue = Queue::default();
+        for (request, name) in [
+            (1, "DP-1"),
+            (1, "DP-2"),
+            (2, "DP-2"),
+            (2, "DP-2"),
+            (2, "DP-3"),
+        ] {
+            queue.push(
+                ServerMsg::OutputPreview {
+                    request,
+                    name: name.into(),
+                    width: 1,
+                    height: 1,
+                },
+                vec![vec![0; 3]],
+            );
+        }
+        let names: Vec<_> = queue
+            .packets
+            .iter()
+            .map(|(msg, _)| match msg {
+                ServerMsg::OutputPreview {
+                    request: 2, name, ..
+                } => name.as_str(),
+                _ => panic!("stale preview"),
+            })
+            .collect();
+        assert_eq!(names, ["DP-2", "DP-3"]);
     }
 
     #[test]
@@ -452,5 +514,32 @@ mod tests {
                 assert!(!writer.drain(&mut reports, Duration::from_secs(1)).await);
             })
             .await;
+    }
+
+    #[test]
+    fn queued_preview_yields_to_video_and_control_messages() {
+        let mut queue = Queue::default();
+        let tile = ServerMsg::PreviewFrame {
+            request: 3,
+            name: "DP-2".into(),
+            width: 192,
+            height: 108,
+            data_len: 1,
+        };
+        queue.push(tile.clone(), vec![vec![42]]);
+        let (msg, data) = video(1);
+        queue.push(msg, data);
+        queue.push(
+            ServerMsg::Pong {
+                t: 9,
+                server_now_ms: 10,
+            },
+            vec![],
+        );
+        assert_eq!(queue.pop().unwrap(), video(1));
+        assert!(matches!(queue.pop().unwrap().0, ServerMsg::Pong { .. }));
+        assert!(!queue.is_empty());
+        assert_eq!(queue.pop().unwrap(), (tile, vec![vec![42]]));
+        assert!(queue.is_empty());
     }
 }

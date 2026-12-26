@@ -121,6 +121,14 @@ pub enum Status {
         outputs: Vec<gliff_proto::OutputInfo>,
         current: String,
         selectable: bool,
+        previews: bool,
+    },
+    OutputPreview {
+        request: u64,
+        name: String,
+        width: u32,
+        height: u32,
+        rgb: Bytes,
     },
     Closed,
 }
@@ -187,6 +195,11 @@ fn offer_cursor(slot: &LatestCursor, shape: CursorShape, status: &StdSender<Stat
     if slot.put(shape) {
         let _ = status.send(Status::Cursor(slot.clone()));
     }
+}
+
+fn preview_len(width: u32, height: u32) -> Option<u32> {
+    let range = 1..=gliff_proto::PREVIEW_SIDE;
+    (range.contains(&width) && range.contains(&height)).then(|| width * height * 3)
 }
 
 /// Read a CursorShape's payload when it is exactly the shape's pixels.
@@ -538,6 +551,7 @@ where
     // estimate is seeded ahead of the first frame ack.
     let mut got_ack = false;
     let mut headless = false;
+    let mut server_previews = false;
     let mut server_locks = false;
     let mut server_client_repeat = false;
     let (mut cfg, pipeline) = loop {
@@ -554,6 +568,10 @@ where
                     );
                 }
                 tracing::debug!(?features, "server features");
+                server_previews = features
+                    .iter()
+                    .any(|f| f == gliff_proto::FEATURE_OUTPUT_PREVIEWS)
+                    && features.iter().any(|f| f == gliff_proto::FEATURE_OUTPUTS);
                 server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
                 server_client_repeat = features.iter().any(|f| f == FEATURE_CLIENT_REPEAT);
                 headless = session.headless;
@@ -639,9 +657,11 @@ where
     let (ui_gone_tx, mut ui_gone) = tokio::sync::oneshot::channel::<()>();
     // Display pixels per stream pixel the UI wants; the main loop applies it.
     let (zoom_tx, mut zoom_rx) = unbounded_channel::<u32>();
+    let requested = Rc::new(std::cell::Cell::new(None));
     {
         let out_tx = out_tx.clone();
         let clipboard = clipboard.clone();
+        let requested = requested.clone();
         tokio::task::spawn_local(async move {
             let mut follow_keymap = true;
             let mut held_keys: BTreeSet<u32> = BTreeSet::new();
@@ -658,6 +678,13 @@ where
                         ClientMsg::Keymap { keymap: text }
                     }
                     cmd = input.recv() => match cmd {
+                        Some(ToWorker::Send(ClientMsg::PreviewOutputs { request })) => {
+                            if !server_previews || headless {
+                                continue;
+                            }
+                            requested.set(Some(request));
+                            ClientMsg::PreviewOutputs { request }
+                        }
                         Some(ToWorker::Send(ClientMsg::Locks { .. })) if !server_locks => continue,
                         Some(ToWorker::Send(ClientMsg::Key { keycode, pressed }))
                             if !server_client_repeat
@@ -685,6 +712,7 @@ where
         });
     }
 
+    let mut expected = BTreeSet::new();
     let mut frames_since = 0u32;
     let mut bytes_since = 0u64;
     let mut decode_ms_acc = 0f32;
@@ -975,11 +1003,36 @@ where
                 current,
                 selectable,
             } => {
+                let previews = selectable && !headless && server_previews;
+                expected.clear();
+                if previews && requested.get().is_some() {
+                    expected.extend(outputs.iter().map(|o| o.name.clone()));
+                }
                 let _ = status.send(Status::Outputs {
                     outputs,
                     current,
                     selectable,
+                    previews,
                 });
+            }
+            ServerMsg::OutputPreview {
+                request,
+                name,
+                width,
+                height,
+            } => {
+                if requested.get() == Some(request) && expected.remove(&name) {
+                    if let Some(len) = preview_len(width, height) {
+                        let rgb = reader.read_payload(len).await?;
+                        let _ = status.send(Status::OutputPreview {
+                            request,
+                            name,
+                            width,
+                            height,
+                            rgb,
+                        });
+                    }
+                }
             }
             other => {
                 if let Ok(clip) = other.into_clipboard() {

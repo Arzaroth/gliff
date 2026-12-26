@@ -5,7 +5,7 @@
 //! The Vulkan objects live entirely on this worker thread; only dmabuf fds
 //! and plain values cross to the GTK thread.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::mpsc::{Sender as StdSender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -200,6 +200,46 @@ fn offer_cursor(slot: &LatestCursor, shape: CursorShape, status: &StdSender<Stat
 fn preview_len(width: u32, height: u32) -> Option<u32> {
     let range = 1..=gliff_proto::PREVIEW_SIDE;
     (range.contains(&width) && range.contains(&height)).then(|| width * height * 3)
+}
+
+#[derive(Default)]
+struct PreviewStreams {
+    request: Option<u64>,
+    expected: BTreeSet<String>,
+    decoders: BTreeMap<String, (u32, u32, gliff_sw::Decoder)>,
+}
+
+impl PreviewStreams {
+    fn accepts(&self, request: u64, name: &str) -> bool {
+        self.request == Some(request) && self.expected.contains(name)
+    }
+
+    fn decode(
+        &mut self,
+        name: &str,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) -> anyhow::Result<Option<Bytes>> {
+        if self
+            .decoders
+            .get(name)
+            .is_none_or(|(w, h, _)| (*w, *h) != (width, height))
+        {
+            self.decoders.insert(
+                name.to_owned(),
+                (width, height, gliff_sw::Decoder::new(false, width, height)?),
+            );
+        }
+        let (_, _, decoder) = self.decoders.get_mut(name).unwrap();
+        Ok(decoder.decode(data, &[])?.map(|frame| {
+            frame
+                .pixels
+                .chunks_exact(4)
+                .flat_map(|p| [p[2], p[1], p[0]])
+                .collect()
+        }))
+    }
 }
 
 /// Read a CursorShape's payload when it is exactly the shape's pixels.
@@ -552,6 +592,7 @@ where
     let mut got_ack = false;
     let mut headless = false;
     let mut server_previews = false;
+    let mut live_previews = false;
     let mut server_locks = false;
     let mut server_client_repeat = false;
     let (mut cfg, pipeline) = loop {
@@ -572,6 +613,10 @@ where
                     .iter()
                     .any(|f| f == gliff_proto::FEATURE_OUTPUT_PREVIEWS)
                     && features.iter().any(|f| f == gliff_proto::FEATURE_OUTPUTS);
+                live_previews = server_previews
+                    && features
+                        .iter()
+                        .any(|f| f == gliff_proto::FEATURE_LIVE_PREVIEWS);
                 server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
                 server_client_repeat = features.iter().any(|f| f == FEATURE_CLIENT_REPEAT);
                 headless = session.headless;
@@ -657,11 +702,11 @@ where
     let (ui_gone_tx, mut ui_gone) = tokio::sync::oneshot::channel::<()>();
     // Display pixels per stream pixel the UI wants; the main loop applies it.
     let (zoom_tx, mut zoom_rx) = unbounded_channel::<u32>();
-    let requested = Rc::new(std::cell::Cell::new(None));
+    let streams = Rc::new(std::cell::RefCell::new(PreviewStreams::default()));
     {
         let out_tx = out_tx.clone();
         let clipboard = clipboard.clone();
-        let requested = requested.clone();
+        let streams = streams.clone();
         tokio::task::spawn_local(async move {
             let mut follow_keymap = true;
             let mut held_keys: BTreeSet<u32> = BTreeSet::new();
@@ -678,12 +723,18 @@ where
                         ClientMsg::Keymap { keymap: text }
                     }
                     cmd = input.recv() => match cmd {
-                        Some(ToWorker::Send(ClientMsg::PreviewOutputs { request })) => {
+                        Some(ToWorker::Send(ClientMsg::WatchOutputs { request })) => {
                             if !server_previews || headless {
                                 continue;
                             }
-                            requested.set(Some(request));
-                            ClientMsg::PreviewOutputs { request }
+                            let previous = streams.replace(PreviewStreams {request, ..Default::default()});
+                            if live_previews && (request.is_some() || previous.request.is_some()) {
+                                ClientMsg::WatchOutputs { request }
+                            } else if let Some(request) = request {
+                                ClientMsg::PreviewOutputs { request }
+                            } else {
+                                continue;
+                            }
                         }
                         Some(ToWorker::Send(ClientMsg::Locks { .. })) if !server_locks => continue,
                         Some(ToWorker::Send(ClientMsg::Key { keycode, pressed }))
@@ -712,7 +763,6 @@ where
         });
     }
 
-    let mut expected = BTreeSet::new();
     let mut frames_since = 0u32;
     let mut bytes_since = 0u64;
     let mut decode_ms_acc = 0f32;
@@ -1004,10 +1054,17 @@ where
                 selectable,
             } => {
                 let previews = selectable && !headless && server_previews;
-                expected.clear();
-                if previews && requested.get().is_some() {
-                    expected.extend(outputs.iter().map(|o| o.name.clone()));
+                let mut streams = streams.borrow_mut();
+                streams.expected.clear();
+                if previews && streams.request.is_some() {
+                    streams
+                        .expected
+                        .extend(outputs.iter().map(|o| o.name.clone()));
                 }
+                let PreviewStreams {
+                    expected, decoders, ..
+                } = &mut *streams;
+                decoders.retain(|name, _| expected.contains(name));
                 let _ = status.send(Status::Outputs {
                     outputs,
                     current,
@@ -1021,9 +1078,13 @@ where
                 width,
                 height,
             } => {
-                if requested.get() == Some(request) && expected.remove(&name) {
+                if !live_previews && streams.borrow().accepts(request, &name) {
+                    streams.borrow_mut().expected.remove(&name);
                     if let Some(len) = preview_len(width, height) {
                         let rgb = reader.read_payload(len).await?;
+                        if streams.borrow().request != Some(request) {
+                            continue;
+                        }
                         let _ = status.send(Status::OutputPreview {
                             request,
                             name,
@@ -1031,6 +1092,43 @@ where
                             height,
                             rgb,
                         });
+                    }
+                }
+            }
+            ServerMsg::PreviewFrame {
+                request,
+                name,
+                width,
+                height,
+                data_len,
+            } => {
+                if !live_previews
+                    || !streams.borrow().accepts(request, &name)
+                    || preview_len(width, height).is_none()
+                    || width % 2 != 0
+                    || height % 2 != 0
+                    || !(1..=gliff_proto::MAX_PREVIEW_BYTES).contains(&data_len)
+                {
+                    continue;
+                }
+                let data = reader.read_payload(data_len).await?;
+                let mut streams = streams.borrow_mut();
+                if streams.accepts(request, &name) {
+                    match streams.decode(&name, width, height, &data) {
+                        Ok(Some(rgb)) => {
+                            let _ = status.send(Status::OutputPreview {
+                                request,
+                                name,
+                                width,
+                                height,
+                                rgb,
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            streams.expected.remove(&name);
+                            tracing::debug!(output = name, error = %e, "cannot decode preview");
+                        }
                     }
                 }
             }
@@ -1392,6 +1490,10 @@ mod session_tests {
     impl FakeServer {
         /// Answer the worker's Hello and send the first StreamConfig.
         async fn handshake(&mut self, config: ServerMsg) {
+            self.handshake_with(config, features()).await;
+        }
+
+        async fn handshake_with(&mut self, config: ServerMsg, features: Vec<String>) {
             let hello = self.rd.read_msg::<ClientMsg>().await.unwrap();
             assert!(matches!(hello, ClientMsg::Hello { .. }), "{hello:?}");
             let ack = ServerMsg::HelloAck {
@@ -1401,7 +1503,7 @@ mod session_tests {
                     output: "test".into(),
                 },
                 outputs: Vec::new(),
-                features: features(),
+                features,
             };
             self.wr.write_msg(&ack).await.unwrap();
             self.wr.write_msg(&config).await.unwrap();
@@ -1636,11 +1738,15 @@ mod session_tests {
     #[test]
     fn only_requested_previews_reach_the_picker() {
         with_session(|mut server| async move {
-            server.handshake(config((640, 480), (640, 480))).await;
+            let mut legacy = features();
+            legacy.retain(|f| f != gliff_proto::FEATURE_LIVE_PREVIEWS);
+            server
+                .handshake_with(config((640, 480), (640, 480)), legacy)
+                .await;
             server.statuses_until(connected).await;
             server
                 .input
-                .send(ToWorker::Send(ClientMsg::PreviewOutputs { request: 2 }))
+                .send(ToWorker::Send(ClientMsg::WatchOutputs { request: Some(2) }))
                 .unwrap();
             server
                 .expect(|m| matches!(m, ClientMsg::PreviewOutputs { request: 2 }))

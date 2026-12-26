@@ -2666,19 +2666,29 @@ fn install_screen_menu(ui: &Rc<App>) {
         .screen_btn
         .popover()
         .expect("the screen menu has a popover");
+    let owner = Rc::new(Cell::new(std::rc::Weak::new()));
+    let opened = owner.clone();
     popover.connect_show(move |_| {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        if active(&ui).is_some_and(|s| s.output_previews.get()) {
-            let request = ui.previews.begin();
-            send(&ui, ClientMsg::PreviewOutputs { request });
+        if let Some(s) = active(&ui).filter(|s| s.output_previews.get()) {
+            opened.set(Rc::downgrade(&s));
+            send_to(
+                &s,
+                ClientMsg::WatchOutputs {
+                    request: Some(ui.previews.begin()),
+                },
+            );
         } else {
             send(&ui, ClientMsg::ListOutputs);
         }
     });
     let weak = Rc::downgrade(ui);
     popover.connect_hide(move |_| {
+        if let Some(s) = owner.take().upgrade() {
+            send_to(&s, ClientMsg::WatchOutputs { request: None });
+        }
         if let Some(ui) = weak.upgrade() {
             ui.previews.clear();
         }

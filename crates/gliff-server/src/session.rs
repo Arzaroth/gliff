@@ -144,6 +144,7 @@ where
                 scale_milli: (output.scale * 1000.0).round() as u32,
                 x: None,
                 y: None,
+                focused: None,
             }],
             features: features(),
         })
@@ -301,6 +302,14 @@ where
         .features
         .iter()
         .any(|feature| feature == gliff_proto::FEATURE_OUTPUTS);
+    let previews_supported = outputs_supported
+        && !session.output.is_headless()
+        && session
+            .caps
+            .features
+            .iter()
+            .any(|f| f == gliff_proto::FEATURE_OUTPUT_PREVIEWS);
+    let mut previews = crate::preview::Previews::default();
     if outputs_supported {
         session.send_outputs();
     }
@@ -313,6 +322,12 @@ where
                 Some(Inbound::Msg(ClientMsg::ListOutputs)) => {
                     if outputs_supported {
                         session.send_outputs();
+                    }
+                    ControlFlow::Continue(())
+                }
+                Some(Inbound::Msg(ClientMsg::PreviewOutputs { request })) => {
+                    if previews_supported {
+                        previews.replace(request, session.send_outputs());
                     }
                     ControlFlow::Continue(())
                 }
@@ -365,6 +380,10 @@ where
                     Some(ev) => clipboard.on_compositor_event(ev),
                     None => clip_open = false,
                 }
+                ControlFlow::Continue(())
+            }
+            (msg, pixels) = previews.next(&session.target) => {
+                session.writer.send(msg, vec![pixels]);
                 ControlFlow::Continue(())
             }
             ev = cap_rx.recv() => session.on_capture(ev)?,
@@ -741,7 +760,9 @@ impl Session {
                 self.inject(InputCmd::SetLocks { caps, num })
             }
             // Handled by the session loop, which owns the capture channel.
-            ClientMsg::ListOutputs | ClientMsg::SelectOutput { .. } => {}
+            ClientMsg::ListOutputs
+            | ClientMsg::SelectOutput { .. }
+            | ClientMsg::PreviewOutputs { .. } => {}
             ClientMsg::Hello { .. } => anyhow::bail!("unexpected second Hello"),
         }
         Ok(ControlFlow::Continue(()))
@@ -893,22 +914,29 @@ impl Session {
 
     /// Tell the client the remote's screens and the one shown. A headless
     /// session lists only its own screen and cannot switch.
-    fn send_outputs(&mut self) {
+    fn send_outputs(&mut self) -> Vec<String> {
+        let mut rendering = Vec::new();
         let selectable = !self.output.is_headless();
-        let info = |o: &SessionOutput, at: Option<(i32, i32)>| ProtoOutput {
+        let info = |o: &SessionOutput, monitor: Option<&hypr_ipc::Monitor>| ProtoOutput {
             name: o.name.clone(),
             width: o.width,
             height: o.height,
             scale_milli: (o.scale * 1000.0).round() as u32,
-            x: at.map(|(x, _)| x),
-            y: at.map(|(_, y)| y),
+            x: monitor.map(|m| m.x),
+            y: monitor.map(|m| m.y),
+            focused: monitor.map(|m| m.focused),
         };
         let outputs = if selectable {
             match self.instance.monitors() {
                 Ok(mons) => mons
                     .iter()
                     .filter(|m| !m.disabled)
-                    .map(|m| info(&mirrored_output(m), Some((m.x, m.y))))
+                    .map(|m| {
+                        if m.dpms_status {
+                            rendering.push(m.name.clone());
+                        }
+                        info(&mirrored_output(m), Some(m))
+                    })
                     .collect(),
                 Err(e) => {
                     tracing::warn!(error = %e, "cannot list outputs");
@@ -926,6 +954,7 @@ impl Session {
             },
             Vec::new(),
         );
+        rendering
     }
 
     /// A mirrored screen keeps its size; when it is larger than the client's

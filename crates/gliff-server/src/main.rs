@@ -6,6 +6,7 @@
 
 mod clipboard;
 mod notify;
+mod preview;
 mod rate;
 mod session;
 mod writer;

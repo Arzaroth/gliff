@@ -34,7 +34,12 @@ pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Optional behaviours this build supports, exchanged in the handshake. A
 /// behaviour is used only when both ends list it.
-pub const FEATURES: &[&str] = &[FEATURE_LOCK_STATE, FEATURE_CLIENT_REPEAT, FEATURE_OUTPUTS];
+pub const FEATURES: &[&str] = &[
+    FEATURE_LOCK_STATE,
+    FEATURE_CLIENT_REPEAT,
+    FEATURE_OUTPUTS,
+    FEATURE_OUTPUT_PREVIEWS,
+];
 
 /// The client sends `ClientMsg::Locks`.
 pub const FEATURE_LOCK_STATE: &str = "lock-state";
@@ -48,6 +53,9 @@ pub const FEATURE_CLIENT_REPEAT: &str = "client-repeat";
 /// Choosing the mirrored screen during a session: `ClientMsg::ListOutputs`
 /// and `SelectOutput`, answered with `ServerMsg::Outputs`.
 pub const FEATURE_OUTPUTS: &str = "outputs";
+
+pub const FEATURE_OUTPUT_PREVIEWS: &str = "output-previews";
+pub const PREVIEW_SIDE: u32 = 256;
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|f| f.to_string()).collect()
@@ -185,6 +193,8 @@ pub struct OutputInfo {
     pub x: Option<i32>,
     #[n(5)]
     pub y: Option<i32>,
+    #[n(6)]
+    pub focused: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -346,6 +356,12 @@ pub enum ClientMsg {
     SelectOutput {
         #[n(0)]
         name: String,
+    },
+    /// Like ListOutputs, with one snapshot per rendering screen for this opening.
+    #[n(27)]
+    PreviewOutputs {
+        #[n(0)]
+        request: u64,
     },
 }
 
@@ -524,6 +540,18 @@ pub enum ServerMsg {
         current: String,
         #[n(2)]
         selectable: bool,
+    },
+    /// Packed RGB8 payload, width × height × 3 bytes. Both sides are in 1..=PREVIEW_SIDE.
+    #[n(19)]
+    OutputPreview {
+        #[n(0)]
+        request: u64,
+        #[n(1)]
+        name: String,
+        #[n(2)]
+        width: u32,
+        #[n(3)]
+        height: u32,
     },
 }
 
@@ -818,6 +846,7 @@ mod tests {
                         scale_milli: 1000,
                         x: None,
                         y: None,
+                        focused: None,
                     }],
                     features: vec![],
                 },
@@ -869,6 +898,7 @@ mod tests {
                         scale_milli: 1000,
                         x: None,
                         y: None,
+                        focused: None,
                     }],
                     current: "DP-1".into(),
                     selectable: true,

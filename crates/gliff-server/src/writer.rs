@@ -47,6 +47,9 @@ impl Queue {
                     keep
                 });
             }
+            ServerMsg::OutputPreview { name, request, .. } => self.packets.retain(|(queued, _)| {
+                !matches!(queued, ServerMsg::OutputPreview { name: old, request: id, .. } if old == name || id != request)
+            }),
             ServerMsg::CursorShape { .. } => self.packets.retain(|(msg, _)| {
                 !matches!(
                     msg,

@@ -110,3 +110,30 @@ fn thumbnail(request: u64, name: String, image: BgraImage) -> Packet {
         rgb,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_bgra_to_rgb_and_fits_both_orientations() {
+        for (width, height, w, h) in [(640, 360, 256, 144), (480, 640, 192, 256), (4, 2, 4, 2)] {
+            let image = BgraImage {
+                width,
+                height,
+                pixels: [1, 2, 3, 0].repeat(width * height),
+            };
+            let (msg, pixels) = thumbnail(4, "DP-1".into(), image);
+            assert_eq!(
+                msg,
+                ServerMsg::OutputPreview {
+                    request: 4,
+                    name: "DP-1".into(),
+                    width: w,
+                    height: h
+                }
+            );
+            assert_eq!(pixels, [3, 2, 1].repeat((w * h) as usize));
+        }
+    }
+}

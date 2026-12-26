@@ -269,6 +269,39 @@ mod tests {
     }
 
     #[test]
+    fn previews_only_queue_once_per_screen_for_the_latest_opening() {
+        let mut queue = Queue::default();
+        for (request, name) in [
+            (1, "DP-1"),
+            (1, "DP-2"),
+            (2, "DP-2"),
+            (2, "DP-2"),
+            (2, "DP-3"),
+        ] {
+            queue.push(
+                ServerMsg::OutputPreview {
+                    request,
+                    name: name.into(),
+                    width: 1,
+                    height: 1,
+                },
+                vec![vec![0; 3]],
+            );
+        }
+        let names: Vec<_> = queue
+            .packets
+            .iter()
+            .map(|(msg, _)| match msg {
+                ServerMsg::OutputPreview {
+                    request: 2, name, ..
+                } => name.as_str(),
+                _ => panic!("stale preview"),
+            })
+            .collect();
+        assert_eq!(names, ["DP-2", "DP-3"]);
+    }
+
+    #[test]
     fn only_the_newest_output_list_waits() {
         let mut queue = Queue::default();
         for current in ["DP-1", "DP-2", "HDMI-A-1"] {

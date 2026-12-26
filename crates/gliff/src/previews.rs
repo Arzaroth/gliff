@@ -139,3 +139,39 @@ pub fn layout(outputs: &[OutputInfo]) -> Vec<(i32, i32)> {
 fn horizontal(n: usize) -> Vec<(i32, i32)> {
     (0..n as i32).map(|i| (i, 0)).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screen(x: i32, y: i32) -> OutputInfo {
+        OutputInfo {
+            name: String::new(),
+            width: 1920,
+            height: 1080,
+            scale_milli: 1500,
+            x: Some(x),
+            y: Some(y),
+            focused: None,
+        }
+    }
+
+    #[test]
+    fn scaled_screens_keep_their_relative_positions() {
+        let screens = [
+            screen(0, 0),
+            screen(-1280, 90),
+            screen(0, -720),
+            screen(1280, 0),
+        ];
+        assert_eq!(layout(&screens), [(1, 1), (0, 1), (1, 0), (2, 1)]);
+    }
+
+    #[test]
+    fn overlapping_or_unknown_positions_still_get_distinct_buttons() {
+        let mut screens = [screen(0, 0), screen(0, 0)];
+        assert_eq!(layout(&screens), [(0, 0), (1, 0)]);
+        screens[0].x = None;
+        assert_eq!(layout(&screens), [(0, 0), (1, 0)]);
+    }
+}

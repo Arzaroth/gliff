@@ -1634,6 +1634,78 @@ mod session_tests {
     }
 
     #[test]
+    fn only_requested_previews_reach_the_picker() {
+        with_session(|mut server| async move {
+            server.handshake(config((640, 480), (640, 480))).await;
+            server.statuses_until(connected).await;
+            server
+                .input
+                .send(ToWorker::Send(ClientMsg::PreviewOutputs { request: 2 }))
+                .unwrap();
+            server
+                .expect(|m| matches!(m, ClientMsg::PreviewOutputs { request: 2 }))
+                .await;
+            let output = |name: &str| gliff_proto::OutputInfo {
+                name: name.into(),
+                width: 640,
+                height: 480,
+                scale_milli: 1000,
+                x: None,
+                y: None,
+                focused: None,
+            };
+            server
+                .wr
+                .write_msg(&ServerMsg::Outputs {
+                    outputs: vec![output("a"), output("b"), output("c")],
+                    current: "a".into(),
+                    selectable: true,
+                })
+                .await
+                .unwrap();
+            for (request, name, width) in [
+                (1, "a", 1),
+                (2, "x", 1),
+                (2, "b", u32::MAX),
+                (2, "a", 1),
+                (2, "a", 1),
+                (2, "c", 1),
+            ] {
+                server
+                    .wr
+                    .write_msg_with_payloads(
+                        &ServerMsg::OutputPreview {
+                            request,
+                            name: name.into(),
+                            width,
+                            height: 1,
+                        },
+                        &[&[1, 2, 3]],
+                    )
+                    .await
+                    .unwrap();
+            }
+            let seen = server
+                .statuses_until(|s| matches!(s, Status::OutputPreview { name, .. } if name == "c"))
+                .await;
+            let received: Vec<_> = seen
+                .iter()
+                .filter_map(|s| match s {
+                    Status::OutputPreview {
+                        request, name, rgb, ..
+                    } => Some((*request, name.as_str(), rgb.as_ref())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                received,
+                [(2, "a", &[1, 2, 3][..]), (2, "c", &[1, 2, 3][..])]
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn cursor_shapes_are_checked_and_coalesced_in_the_session() {
         let shape = |width: u32, argb_len: u32| ServerMsg::CursorShape {
             id: width,

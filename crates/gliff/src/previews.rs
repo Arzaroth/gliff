@@ -41,6 +41,17 @@ impl Previews {
         self.paint(request, name, &texture);
     }
 
+    pub fn show_live(&self, request: u64, name: &str, frame: gliff_sw::BgraFrame) {
+        let texture = gdk::MemoryTexture::new(
+            frame.width as i32,
+            frame.height as i32,
+            gdk::MemoryFormat::B8g8r8x8,
+            &glib::Bytes::from_owned(frame.pixels),
+            frame.width as usize * 4,
+        );
+        self.paint(request, name, &texture);
+    }
+
     fn paint(&self, request: u64, name: &str, texture: &gdk::MemoryTexture) {
         if self.request.get() != request {
             return;

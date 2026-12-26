@@ -1822,6 +1822,17 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                         refresh_screens(&ui);
                     }
                 }
+                Status::LivePreview {
+                    request,
+                    name,
+                    latest,
+                } => {
+                    if let Some(frame) = latest.take() {
+                        if is_active(&ui, &s) && ui.screen_btn.is_active() {
+                            ui.previews.show_live(request, &name, frame);
+                        }
+                    }
+                }
                 Status::OutputPreview {
                     request,
                     name,

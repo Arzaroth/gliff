@@ -123,6 +123,11 @@ pub enum Status {
         selectable: bool,
         previews: bool,
     },
+    LivePreview {
+        request: u64,
+        name: String,
+        latest: Latest<gliff_sw::BgraFrame>,
+    },
     OutputPreview {
         request: u64,
         name: String,
@@ -214,7 +219,13 @@ fn preview_len(width: u32, height: u32) -> Option<u32> {
 struct PreviewStreams {
     request: Option<u64>,
     expected: BTreeSet<String>,
-    decoders: BTreeMap<String, (u32, u32, gliff_sw::Decoder)>,
+    decoders: BTreeMap<String, PreviewDecoder>,
+}
+
+struct PreviewDecoder {
+    size: (u32, u32),
+    decoder: gliff_sw::Decoder,
+    latest: Latest<gliff_sw::BgraFrame>,
 }
 
 impl PreviewStreams {
@@ -228,25 +239,29 @@ impl PreviewStreams {
         width: u32,
         height: u32,
         data: &[u8],
-    ) -> anyhow::Result<Option<Bytes>> {
+    ) -> anyhow::Result<Option<Latest<gliff_sw::BgraFrame>>> {
+        let size = (width, height);
         if self
             .decoders
             .get(name)
-            .is_none_or(|(w, h, _)| (*w, *h) != (width, height))
+            .is_none_or(|stream| stream.size != size)
         {
             self.decoders.insert(
                 name.to_owned(),
-                (width, height, gliff_sw::Decoder::new(false, width, height)?),
+                PreviewDecoder {
+                    size,
+                    decoder: gliff_sw::Decoder::new(false, width, height)?,
+                    latest: Latest::default(),
+                },
             );
         }
-        let (_, _, decoder) = self.decoders.get_mut(name).unwrap();
-        Ok(decoder.decode(data, &[])?.map(|frame| {
-            frame
-                .pixels
-                .chunks_exact(4)
-                .flat_map(|p| [p[2], p[1], p[0]])
-                .collect()
-        }))
+        let stream = self.decoders.get_mut(name).unwrap();
+        if let Some(frame) = stream.decoder.decode(data, &[])? {
+            if stream.latest.put(frame) {
+                return Ok(Some(stream.latest.clone()));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1123,13 +1138,11 @@ where
                 let mut streams = streams.borrow_mut();
                 if streams.accepts(request, &name) {
                     match streams.decode(&name, width, height, &data) {
-                        Ok(Some(rgb)) => {
-                            let _ = status.send(Status::OutputPreview {
+                        Ok(Some(latest)) => {
+                            let _ = status.send(Status::LivePreview {
                                 request,
                                 name,
-                                width,
-                                height,
-                                rgb,
+                                latest,
                             });
                         }
                         Ok(None) => {}

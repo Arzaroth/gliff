@@ -288,6 +288,20 @@ Every crate with `unsafe` documents the safety requirements at each block.
   start. The writer keeps only the newest queued `Outputs`. A headless
   session lists only its own screen and refuses to switch.
 
+- **Screen previews.** When both peers advertise `outputs` and
+  `output-previews`, opening the picker sends `PreviewOutputs` instead of
+  `ListOutputs`. The server sends the updated list first. Optional logical
+  coordinates and focus in `OutputInfo` let the picker arrange the buttons
+  and mark focus independently of the mirrored screen.
+  A worker captures awake monitors one at a time through wl_shm, without
+  changing the active stream or input. It orients and downsamples each
+  frame to at most 256 pixels on its longest side. Each `OutputPreview`
+  carries the request number, output name, width and height followed by
+  packed RGB8 pixels. A failed capture leaves the button usable by name.
+  Reopening replaces pending work. The client ignores late snapshots from
+  earlier requests and drops the textures when the picker closes.
+  Headless sessions ignore preview requests.
+
 ## Measurements
 
 On an AMD Radeon RX 7600 (RADV for compute, radeonsi for the codec, Mesa

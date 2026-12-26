@@ -87,10 +87,15 @@ remote's own monitors as well, and connecting can turn those monitors back
 on. Anyone at the remote machine can then see the desktop and use its
 keyboard and mouse while you work.
 
-When gliff mirrors a screen of the remote machine, the screen button in the
-header lists the remote's screens and switches the mirrored one without
-reconnecting. The list is read again each time the menu opens, so it shows
-screens plugged in since. A private screen cannot be switched.
+When mirroring, open the screen button in the header to choose another
+monitor without reconnecting. The check marks the monitor you are viewing.
+“Focused” marks the one that has focus on the remote computer.
+
+Opening the picker requests a snapshot of **every awake remote monitor**,
+including those you are not viewing. Close the picker to discard the images.
+Reopen it to refresh them and find newly connected monitors. You can still
+pick a monitor by name when a snapshot is unavailable. Older servers with
+screen selection show a text list. Private sessions have no screen picker.
 
 Every machine you connect to gets a tab in the title bar. Click a tab to
 connect to that machine, or to switch to it: each connection keeps running

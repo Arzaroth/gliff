@@ -55,6 +55,7 @@ video, cursor and pongs flow server→client.
 | `hypr-input` | virtual keyboard (xkb state) + virtual pointer + clipboard bridge (mime types and pipes) on calloop threads | none |
 | `gliff-va` | libva display, H.264 encode/decode contexts on driver-owned surfaces, dmabuf export, the H.264 header parser and writer | yes, libva calls through committed bindgen output |
 | `gliff-vk` | Vulkan device, dmabuf import/export, split/recombine compute, the pipeline that hands surfaces to `gliff-va` | yes, Vulkan API calls |
+| `gliff-audio` | Opus encode/decode, the client's playout buffer and resampler, and its output device (cpal over ALSA) | none |
 | `gliff-sw` | CPU fallback with OpenH264 encode/decode, fused BGRA<->I420 conversion | the encoder trace level through the raw API, and the AVX2 row kernels (pointer loads and stores) |
 | `gliff-server` | ties capture+input+encoder to the protocol; `--stdio`/`--listen` | none |
 | `gliff` | GTK4/libadwaita UI, decode worker | one block: hands GTK a dmabuf fd |
@@ -283,8 +284,12 @@ Every crate with `unsafe` documents the safety requirements at each block.
   `fullscreen` and an `opaque` rule, so the app's first window covers the
   screen and the bar the remote's shell starts on every output, even with
   a translucent background, and its popups render inside it. Every 500 ms
-  it lists the windows on that workspace: a title change goes to the
-  client as `AppTitle`, and once a window has existed and none is left
+  it lists the windows on that workspace. Their processes become the
+  session's sound filter: the audio linker links only streams whose
+  `application.process.id` (on the node or its client) is one of them or
+  descends from one, read through `/proc/<pid>/stat`; with no audio graph
+  to filter, an app session sends no sound rather than the whole output.
+  A title change goes to the client as `AppTitle`, and once a window has existed and none is left
   (or none opened within 30 s) it sends `AppClosed`, stops encoding, lets
   the writer flush for at most half a second and ends. Ending the session any
   other way first closes the app's windows through `close_window`; if
@@ -295,6 +300,33 @@ Every crate with `unsafe` documents the safety requirements at each block.
   Lua config refuses it. The client's `--app` passes the command
   shell-quoted, since ssh joins its arguments into one remote command
   line, shows no tabs, remembers nothing and never reconnects by itself.
+
+- **Sound.** A client that wants sound sends `ClientMsg::Audio` to a
+  server that listed the `audio` feature; the Linux client asks only for
+  the tab it shows, so background sessions record nothing. The server
+  answers with `AudioStart` and then one `AudioFrame` per 10 ms Opus packet
+  (48 kHz stereo, restricted low-delay, 128 kbit/s). Packets share the TCP
+  stream with video: the Linux writer normally queues them ahead of a waiting
+  video frame, keeping audio order and at most half a second of packets. Pending
+  Pings/Pongs limit that priority so heartbeats still make progress; cursor and
+  clipboard updates do not. At most 50 audio messages can overtake any one
+  waiting video frame, so video and control messages also progress on slow links
+  without heartbeat support. Audio restarts do not reset this budget. The client
+  conceals short gaps in sequence numbers.
+  The client plays through a buffer read by a cubic resampler (`gliff-audio`
+  `Jitter`): the ratio converts 48 kHz to the device rate and leans by at
+  most 0.5% toward the target fill, which absorbs clock drift without
+  dropping samples. The target starts at 100 ms, grows by 20 ms after a
+  short packet gap and shrinks after 30 s of calm, between 40 and 250 ms; a burst
+  more than 150 ms past it (after a stall) is cut back at once.
+  With PipeWire, hosts record what applications play, except Gliff, so two
+  machines that show each other do not echo. The server runs `pw-record`
+  unconnected and links every application's output stream into it except
+  the `gliff` client's, following `pw-dump --monitor` and adding links with
+  `pw-link`. Without `pw-dump` it records the default output's monitor, and
+  without `pw-record` the same monitor through `parec`; both hold what a
+  local Gliff client plays, so two such hosts that show each other echo.
+  The recorders run as children so the server links no audio library.
 
 ## Measurements
 

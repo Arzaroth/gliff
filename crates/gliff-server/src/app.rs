@@ -21,6 +21,39 @@ pub enum Poll {
     Closed,
 }
 
+/// The processes of an app's windows and their descendants, which the
+/// session sends the sound of. The app's watcher keeps it current.
+#[derive(Clone, Default)]
+pub struct Processes(std::sync::Arc<std::sync::Mutex<Vec<u64>>>);
+
+impl Processes {
+    pub(crate) fn set(&self, roots: Vec<u64>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = roots;
+    }
+
+    /// Whether `pid` is one of the roots or descends from one.
+    pub fn contains(&self, pid: u64) -> bool {
+        let roots = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut pid = pid;
+        for _ in 0..64 {
+            if roots.contains(&pid) {
+                return true;
+            }
+            match parent(pid) {
+                Some(parent) if parent > 1 => pid = parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
+fn parent(pid: u64) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
 /// The running app. A thread lists its windows, since a slow compositor
 /// would hold up the session's loop, and reports a new title or the close.
 pub struct App {
@@ -29,6 +62,7 @@ pub struct App {
     stop: Option<std::sync::mpsc::Sender<()>>,
     watcher: Option<std::thread::JoinHandle<Watch>>,
     launched: bool,
+    processes: Processes,
 }
 
 struct Watch {
@@ -37,6 +71,7 @@ struct Watch {
     started: Instant,
     opened: bool,
     title: String,
+    processes: Processes,
 }
 
 impl App {
@@ -50,12 +85,14 @@ impl App {
         let workspace = format!("gliff-app-{}", std::process::id());
         let (polls, polled) = tokio::sync::mpsc::unbounded_channel();
         let (stop, stopped) = std::sync::mpsc::channel();
+        let processes = Processes::default();
         let mut watch = Watch {
             instance: instance.clone(),
             workspace: workspace.clone(),
             started: Instant::now(),
             opened: false,
             title: String::new(),
+            processes: processes.clone(),
         };
         let watcher = std::thread::Builder::new()
             .name("gliff-app".into())
@@ -81,6 +118,7 @@ impl App {
             stop: Some(stop),
             watcher: Some(watcher),
             launched: false,
+            processes,
         };
         instance
             .bare_workspace_on(&app.workspace, output)
@@ -96,6 +134,10 @@ impl App {
         app.launched = true;
         tracing::info!(command, workspace = app.workspace, "app started");
         Ok((app, polled))
+    }
+
+    pub fn processes(&self) -> Processes {
+        self.processes.clone()
     }
 }
 
@@ -116,6 +158,12 @@ impl Watch {
             return None;
         };
         self.opened = true;
+        self.processes.set(
+            windows
+                .iter()
+                .filter_map(|w| u64::try_from(w.pid).ok())
+                .collect(),
+        );
         if first.title != self.title {
             self.title = first.title.clone();
             return Some(Poll::Title(self.title.clone()));
@@ -177,5 +225,23 @@ mod tests {
         let ours = on_workspace(clients, "gliff-app-7");
         assert_eq!(ours.len(), 1);
         assert_eq!(ours[0].address, "0x1");
+    }
+
+    #[test]
+    fn processes_are_the_roots_and_their_descendants() {
+        let me = u64::from(std::process::id());
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let processes = Processes::default();
+        assert!(!processes.contains(me));
+        processes.set(vec![me]);
+        assert!(processes.contains(me));
+        assert!(processes.contains(u64::from(child.id())));
+        assert!(!processes.contains(parent(me).unwrap()));
+        assert!(!processes.contains(1));
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 }

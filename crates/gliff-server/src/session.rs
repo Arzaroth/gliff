@@ -311,9 +311,22 @@ where
         .features
         .iter()
         .any(|feature| feature == gliff_proto::FEATURE_APP);
+    let audio_supported = session
+        .caps
+        .features
+        .iter()
+        .any(|feature| feature == gliff_proto::FEATURE_AUDIO);
+    let mut sound = match &session.app {
+        Some(app) => crate::audio::Sound::only(app.processes()),
+        None => crate::audio::Sound::default(),
+    };
     loop {
         let flow = tokio::select! {
             msg = msg_rx.recv() => match msg {
+                Some(Inbound::Msg(ClientMsg::Audio { enabled })) => {
+                    sound.set(enabled && audio_supported, &session.writer);
+                    ControlFlow::Continue(())
+                }
                 Some(Inbound::Msg(msg)) => session.on_client_msg(msg).await?,
                 Some(Inbound::Clipboard(msg, payload)) => {
                     // A host copy already queued counts before a client offer that crossed it.
@@ -375,6 +388,10 @@ where
                         ControlFlow::Continue(())
                     }
                 }
+            }
+            packet = sound.next(), if sound.is_on() => {
+                sound.send(packet, &session.writer);
+                ControlFlow::Continue(())
             }
             report = write_reports.recv() => {
                 let elapsed = report.context("writer task ended")??;
@@ -745,6 +762,8 @@ impl Session {
                 tracing::debug!(caps, num, "client locks");
                 self.inject(InputCmd::SetLocks { caps, num })
             }
+            // Handled by the session loop, which owns the sound.
+            ClientMsg::Audio { .. } => {}
             ClientMsg::Hello { .. } => anyhow::bail!("unexpected second Hello"),
         }
         Ok(ControlFlow::Continue(()))

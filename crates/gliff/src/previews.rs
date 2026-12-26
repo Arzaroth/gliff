@@ -31,19 +31,23 @@ impl Previews {
     }
 
     pub fn show(&self, request: u64, name: &str, width: u32, height: u32, rgb: bytes::Bytes) {
+        let texture = gdk::MemoryTexture::new(
+            width as i32,
+            height as i32,
+            gdk::MemoryFormat::R8g8b8,
+            &glib::Bytes::from_owned(rgb),
+            width as usize * 3,
+        );
+        self.paint(request, name, &texture);
+    }
+
+    fn paint(&self, request: u64, name: &str, texture: &gdk::MemoryTexture) {
         if self.request.get() != request {
             return;
         }
         if let Some((icon, picture)) = self.pictures.borrow().get(name) {
-            let texture = gdk::MemoryTexture::new(
-                width as i32,
-                height as i32,
-                gdk::MemoryFormat::R8g8b8,
-                &glib::Bytes::from_owned(rgb),
-                width as usize * 3,
-            );
             icon.set_opacity(0.0);
-            picture.set_paintable(Some(&texture));
+            picture.set_paintable(Some(texture));
         }
     }
 

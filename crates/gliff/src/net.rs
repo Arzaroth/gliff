@@ -170,21 +170,29 @@ pub struct CursorShape {
     pub argb: Vec<u8>,
 }
 
-/// The newest cursor shape the UI has not taken yet. Shapes replace each
-/// other here instead of queueing on the status channel, so a server that
-/// sends shapes faster than the UI polls holds at most one in memory.
-#[derive(Clone, Default)]
-pub struct LatestCursor(Arc<Mutex<Option<CursorShape>>>);
+type LatestCursor = Latest<CursorShape>;
 
-impl LatestCursor {
-    /// Store `shape` over any untaken one. True when the slot was empty, so
-    /// the UI needs a fresh notice; otherwise one is already on its way.
-    fn put(&self, shape: CursorShape) -> bool {
+pub struct Latest<T>(Arc<Mutex<Option<T>>>);
+
+impl<T> Default for Latest<T> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<T> Clone for Latest<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Latest<T> {
+    fn put(&self, value: T) -> bool {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        slot.replace(shape).is_none()
+        slot.replace(value).is_none()
     }
 
-    pub fn take(&self) -> Option<CursorShape> {
+    pub fn take(&self) -> Option<T> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }

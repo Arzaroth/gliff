@@ -52,7 +52,7 @@ impl Previews {
     }
 }
 
-fn capture(target: Target, name: &str) -> Result<BgraImage> {
+fn open_capture(target: Target, name: &str) -> Result<(Capturer, mpsc::Receiver<CaptureEvent>)> {
     let mut config = CaptureConfig::new(name);
     config.target = target;
     config.mode = CaptureMode::Shm;
@@ -74,6 +74,11 @@ fn capture(target: Target, name: &str) -> Result<BgraImage> {
             }
         }),
     )?;
+    Ok((capturer, rx))
+}
+
+fn capture(target: Target, name: &str) -> Result<BgraImage> {
+    let (capturer, rx) = open_capture(target, name)?;
     capturer.request_frame()?;
     let event = match rx.recv_timeout(Duration::from_millis(250)) {
         Err(mpsc::RecvTimeoutError::Timeout) => {

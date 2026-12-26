@@ -1757,6 +1757,110 @@ mod session_tests {
     }
 
     #[test]
+    fn live_previews_replace_pending_pixels_and_stop_on_close() {
+        with_session(|mut server| async move {
+            server.handshake(config((640, 480), (640, 480))).await;
+            server.statuses_until(connected).await;
+            let watch = |request| ToWorker::Send(ClientMsg::WatchOutputs { request });
+            server.input.send(watch(Some(7))).unwrap();
+            server
+                .expect(|m| matches!(m, ClientMsg::WatchOutputs { request: Some(7) }))
+                .await;
+            let outputs = ServerMsg::Outputs {
+                outputs: vec![gliff_proto::OutputInfo {
+                    name: "DP-1".into(),
+                    width: 640,
+                    height: 480,
+                    scale_milli: 1000,
+                    x: None,
+                    y: None,
+                    focused: None,
+                }],
+                current: "DP-1".into(),
+                selectable: true,
+            };
+            server.wr.write_msg(&outputs).await.unwrap();
+            server
+                .statuses_until(|s| matches!(s, Status::Outputs { .. }))
+                .await;
+            let mut encoder = gliff_sw::Encoder::new(
+                gliff_sw::EncoderSettings {
+                    width: 96,
+                    height: 72,
+                    bitrate: 72_000,
+                    framerate: 4,
+                },
+                false,
+            )
+            .unwrap();
+            let frame = |request, name: &str, width, data_len| ServerMsg::PreviewFrame {
+                request,
+                name: name.into(),
+                width,
+                height: 72,
+                data_len,
+            };
+            for invalid in [
+                frame(6, "DP-1", 96, 1),
+                frame(7, "unknown", 96, 1),
+                frame(7, "DP-1", 97, 1),
+                frame(7, "DP-1", 96, u32::MAX),
+            ] {
+                server
+                    .wr
+                    .write_msg_with_payloads(&invalid, &[&[0]])
+                    .await
+                    .unwrap();
+            }
+            for level in [20, 200] {
+                let data = encoder
+                    .encode_bgra(&[level, level, level, 255].repeat(96 * 72), false)
+                    .unwrap()
+                    .main;
+                server
+                    .wr
+                    .write_msg_with_payloads(&frame(7, "DP-1", 96, data.len() as u32), &[&data])
+                    .await
+                    .unwrap();
+            }
+            server.wr.write_msg(&outputs).await.unwrap();
+            let statuses = server
+                .statuses_until(|s| matches!(s, Status::Outputs { .. }))
+                .await;
+            let mut tiles = statuses.iter().filter_map(|s| match s {
+                Status::LivePreview {
+                    request: 7,
+                    name,
+                    latest,
+                } if name == "DP-1" => latest.take(),
+                _ => None,
+            });
+            assert!(tiles.next().unwrap().pixels[0].abs_diff(200) < 10);
+            assert!(tiles.next().is_none());
+
+            server.input.send(watch(None)).unwrap();
+            server
+                .expect(|m| matches!(m, ClientMsg::WatchOutputs { request: None }))
+                .await;
+            let data = encoder
+                .encode_bgra(&[30, 30, 30, 255].repeat(96 * 72), true)
+                .unwrap()
+                .main;
+            server
+                .wr
+                .write_msg_with_payloads(&frame(7, "DP-1", 96, data.len() as u32), &[&data])
+                .await
+                .unwrap();
+            server.wr.write_msg(&outputs).await.unwrap();
+            let seen = server
+                .statuses_until(|s| matches!(s, Status::Outputs { .. }))
+                .await;
+            assert!(!seen.iter().any(|s| matches!(s, Status::LivePreview { .. })));
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn only_requested_previews_reach_the_picker() {
         with_session(|mut server| async move {
             let mut legacy = features();

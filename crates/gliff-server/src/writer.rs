@@ -515,4 +515,31 @@ mod tests {
             })
             .await;
     }
+
+    #[test]
+    fn queued_preview_yields_to_video_and_control_messages() {
+        let mut queue = Queue::default();
+        let tile = ServerMsg::PreviewFrame {
+            request: 3,
+            name: "DP-2".into(),
+            width: 192,
+            height: 108,
+            data_len: 1,
+        };
+        queue.push(tile.clone(), vec![vec![42]]);
+        let (msg, data) = video(1);
+        queue.push(msg, data);
+        queue.push(
+            ServerMsg::Pong {
+                t: 9,
+                server_now_ms: 10,
+            },
+            vec![],
+        );
+        assert_eq!(queue.pop().unwrap(), video(1));
+        assert!(matches!(queue.pop().unwrap().0, ServerMsg::Pong { .. }));
+        assert!(!queue.is_empty());
+        assert_eq!(queue.pop().unwrap(), (tile, vec![vec![42]]));
+        assert!(queue.is_empty());
+    }
 }

@@ -256,4 +256,34 @@ mod tests {
             assert_eq!(pixels, [3, 2, 1].repeat((w * h) as usize));
         }
     }
+
+    #[test]
+    fn only_changes_produce_frames_and_rotation_starts_a_new_stream() {
+        let image = |width, height, value| BgraImage {
+            width,
+            height,
+            pixels: [value, value, value, 255].repeat(width * height),
+        };
+        let mut video = Video::default();
+        for (w, h) in [(192, 108), (108, 192)] {
+            let mut decoder = gliff_sw::Decoder::new(false, w, h).unwrap();
+            for level in [20, 200] {
+                let next = || image(2 * w as usize, 2 * h as usize, level);
+                let (msg, data) = video.encode(11, "HDMI-1", next()).unwrap().unwrap();
+                assert_eq!(
+                    msg,
+                    ServerMsg::PreviewFrame {
+                        request: 11,
+                        name: "HDMI-1".into(),
+                        width: w,
+                        height: h,
+                        data_len: data.len() as u32
+                    }
+                );
+                let decoded = decoder.decode(&data, &[]).unwrap().unwrap();
+                assert!(decoded.pixels[0].abs_diff(level) < 10);
+                assert!(video.encode(11, "HDMI-1", next()).unwrap().is_none());
+            }
+        }
+    }
 }

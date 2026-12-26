@@ -845,6 +845,8 @@ mod tests {
             (ClientMsg::RequestKeyframe, "820780"),
             (ClientMsg::ListOutputs, "821580"),
             (ClientMsg::PreviewOutputs { request: 1 }, "82181b8101"),
+            (ClientMsg::WatchOutputs { request: Some(1) }, "82181c8101"),
+            (ClientMsg::WatchOutputs { request: None }, "82181c80"),
             (
                 ClientMsg::SelectOutput {
                     name: "DP-1".into(),
@@ -916,6 +918,16 @@ mod tests {
                     height: 144,
                 },
                 "821384016444502d311901001890",
+            ),
+            (
+                ServerMsg::PreviewFrame {
+                    request: 1,
+                    name: "DP-1".into(),
+                    width: 192,
+                    height: 108,
+                    data_len: 100,
+                },
+                "821485016444502d3118c0186c1864",
             ),
             (ServerMsg::error(ERROR_VERSION, "m"), "82098301616d01"),
             (

@@ -602,7 +602,7 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
         let caps = ClientCaps { codecs: vec![Codec::H264], max_width: 1280, max_height: 720, chroma: vec![ChromaMode::Dual420, ChromaMode::Single420], features: gliff_proto::features() };
         writer.write_msg(&ClientMsg::Hello { version: gliff_proto::PROTOCOL_VERSION, keymap: String::new(), caps }).await?;
         let ack = reader.read_msg::<ServerMsg>().await?;
-        let ServerMsg::HelloAck { session, outputs, .. } = ack else { bail!("expected HelloAck, got {ack:?}") };
+        let ServerMsg::HelloAck { session, outputs, features, .. } = ack else { bail!("expected HelloAck, got {ack:?}") };
         eprintln!("  HelloAck: headless={} output={} ({} outputs)", session.headless, session.output, outputs.len());
         // A Ping may arrive before the StreamConfig; answer it right away.
         let (mut w, mut h, mut chroma) = loop {
@@ -693,6 +693,10 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
             eprintln!("CLIP-RECV-FILES: {} entries", files.len());
             Ok(None)
         }
+        if std::env::var_os("GLIFF_PREVIEW_OUTPUTS").is_some() {
+            anyhow::ensure!(features.iter().any(|f| f == gliff_proto::FEATURE_OUTPUT_PREVIEWS));
+            writer.write_msg(&ClientMsg::PreviewOutputs { request: 42 }).await?;
+        }
         let mut select_poll = tokio::time::interval(Duration::from_millis(100));
         while got < frames {
             let msg = tokio::select! {
@@ -759,6 +763,12 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                     scaled = if session.headless { scale_milli == 2000 } else { w <= 800 && h <= 600 && scale_milli < 1000 };
                 }
                 ServerMsg::CursorShape { argb_len, .. } => { let _ = reader.read_payload(argb_len).await?; }
+                ServerMsg::OutputPreview { request, name, width, height } => {
+                    let sides = 1..=gliff_proto::PREVIEW_SIDE;
+                    anyhow::ensure!(request == 42 && sides.contains(&width) && sides.contains(&height));
+                    reader.read_payload(width * height * 3).await?;
+                    eprintln!("PREVIEW: {name} {width}x{height}");
+                }
                 ServerMsg::Outputs { outputs, current, selectable } => {
                     let names: Vec<&str> = outputs.iter().map(|o| o.name.as_str()).collect();
                     eprintln!("OUTPUTS: current={current} selectable={selectable} screens={}", names.join(","));

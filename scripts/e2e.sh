@@ -391,7 +391,7 @@ GLIFF_SELECT_OUTPUT=$second timeout 30 $PROBE --video "$CLIENT_VIDEO" serve-test
     || fail "screen selection client ($(tail -2 "$selectlog" | tr '\n' ' '))"
 kill "$sdp" "$ssp" 2>/dev/null; sleep 1
 grep -q "^OUTPUTS: current=$first selectable=true screens=.*$second" "$selectlog" || fail "the server did not list its screens ($(grep OUTPUTS "$selectlog" | head -1))"
-grep -q '^PREVIEW:' "$selectlog" && fail "received a preview without requesting one"
+grep -Eq '^(LIVE|PREVIEW):' "$selectlog" && fail "received a preview without requesting one"
 grep -q "^OUTPUTS: current=$second selectable=true" "$selectlog" || fail "the server did not switch to $second ($(grep OUTPUTS "$selectlog" | tr '\n' ' '))"
 # The probe sends no Resize of its own here, so the only reconfig after the
 # switch is the refit to the second screen's 4:3 shape.
@@ -404,12 +404,12 @@ grep -q '^PASS decoded 20 frames' "$selectlog" || fail "frames stopped after swi
 "$SERVER" --listen 127.0.0.1:9053 --headless --instance "$NEST_SIG" >/tmp/gliff-e2e-select-server.log 2>&1 &
 ssp=$!; PIDS+=("$ssp"); sleep 2
 damage & sdp=$!; PIDS+=("$sdp")
-GLIFF_PREVIEW_OUTPUTS=1 GLIFF_SELECT_OUTPUT=$first timeout 30 $PROBE --video "$CLIENT_VIDEO" serve-test --connect 127.0.0.1:9053 --frames 8 >"$selectlog" 2>&1 \
+GLIFF_PREVIEW_OUTPUTS=1 GLIFF_LIVE_PREVIEWS=1 GLIFF_SELECT_OUTPUT=$first timeout 30 $PROBE --video "$CLIENT_VIDEO" serve-test --connect 127.0.0.1:9053 --frames 8 >"$selectlog" 2>&1 \
     || fail "private screen selection client ($(tail -2 "$selectlog" | tr '\n' ' '))"
 kill "$sdp" "$ssp" 2>/dev/null; sleep 1
 grep -q "^OUTPUTS: current=gliff[^ ]* selectable=false" "$selectlog" || fail "a private screen offered to switch ($(grep OUTPUTS "$selectlog" | head -1))"
 grep -q "^OUTPUTS: current=$first" "$selectlog" && fail "a private screen switched to $first"
-grep -q '^PREVIEW:' "$selectlog" && fail "a private session received a monitor preview"
+grep -Eq '^(LIVE|PREVIEW):' "$selectlog" && fail "a private session received a monitor preview"
 "$SERVER" --listen 127.0.0.1:9053 --output "$first" --instance "$NEST_SIG" >/tmp/gliff-e2e-select-server.log 2>&1 &
 ssp=$!; PIDS+=("$ssp"); sleep 2
 GLIFF_PREVIEW_OUTPUTS=1 timeout 30 $PROBE --video "$CLIENT_VIDEO" serve-test --connect 127.0.0.1:9053 --frames 100000 >"$selectlog" 2>&1 &
@@ -418,6 +418,19 @@ wait_recv "^PREVIEW: $first " "$selectlog" || fail "no preview of $first ($(tail
 wait_recv "^PREVIEW: $second 256x192$" "$selectlog" || fail "no 4:3 preview of $second ($(tail -3 "$selectlog"))"
 grep -q "^OUTPUTS: current=$second " "$selectlog" && fail "a preview switched the mirror"
 kill "$spp" "$ssp" 2>/dev/null; sleep 1
+"$SERVER" --listen 127.0.0.1:9053 --output "$first" --instance "$NEST_SIG" >/tmp/gliff-e2e-select-server.log 2>&1 &
+ssp=$!; PIDS+=("$ssp"); sleep 2
+damage & sdp=$!; PIDS+=("$sdp")
+GLIFF_LIVE_PREVIEWS=1 timeout 30 $PROBE --video "$CLIENT_VIDEO" serve-test --connect 127.0.0.1:9053 --frames 100000 >"$selectlog" 2>&1 &
+spp=$!; PIDS+=("$spp")
+wait_recv '^PREVIEWS STOPPED' "$selectlog" || fail "live updates or stop missing ($(tail -5 "$selectlog"))"
+grep -q "^LIVE: $first " "$selectlog" || fail "no live preview of $first"
+grep -q "^LIVE: $second 192x144 " "$selectlog" || fail "no live preview of $second"
+sleep 1
+kill -0 "$spp" || fail "closing the picker ended the session"
+sed -n '/^PREVIEWS STOPPED/,$p' "$selectlog" | grep -q '^LIVE:' && fail "previews continued after close"
+grep -q "^OUTPUTS: current=$second " "$selectlog" && fail "live previews switched the mirror"
+kill "$spp" "$ssp" "$sdp" 2>/dev/null; sleep 1
 hyprctl output remove "$second" >/dev/null 2>&1
 # A screen plugged in after the session started can be chosen too.
 "$SERVER" --listen 127.0.0.1:9053 --output "$first" --instance "$NEST_SIG" >/tmp/gliff-e2e-select-server.log 2>&1 &

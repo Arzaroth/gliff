@@ -253,7 +253,7 @@ where
         fps_cmd,
         encode_us: 0.0,
         next_send_at: Instant::now(),
-        next_mode_check_at: Instant::now(),
+        next_mode_set_at: Instant::now(),
         last_frame: None,
         refines: MAX_REFINES,
         next_refine_at: Instant::now(),
@@ -471,7 +471,7 @@ struct Session {
     encode_us: f64,
     /// The pace slot for the next frame.
     next_send_at: Instant,
-    next_mode_check_at: Instant,
+    next_mode_set_at: Instant,
     /// The last frame that went out, kept for still-picture refinement and
     /// for the keyframe after a ladder step on a static screen. It pins one
     /// capture ring slot, which the ring's extra buffer pays for.
@@ -766,38 +766,6 @@ impl Session {
         seen.unwrap_or(scale)
     }
 
-    /// A config reload drops the monitor rule that set a headless output's
-    /// mode and every frame then mismatches; set the mode again if so.
-    fn restore_headless_mode(&mut self) {
-        let now = Instant::now();
-        if now < self.next_mode_check_at {
-            return;
-        }
-        // Let Hyprland apply the rule before another mismatched frame retries.
-        self.next_mode_check_at = now + Duration::from_secs(1);
-        let (width, height, scale) = (self.output.width, self.output.height, self.output.scale);
-        let Ok(mons) = self.instance.monitors() else {
-            return;
-        };
-        let Some(m) = mons.iter().find(|m| m.name == self.output.name) else {
-            return;
-        };
-        if (m.width & !1, m.height & !1) == (width, height) {
-            return;
-        }
-        tracing::warn!(
-            width = m.width,
-            height = m.height,
-            "headless output lost its mode; restoring it"
-        );
-        if let Err(e) = self
-            .instance
-            .set_monitor_mode(&self.output.name, width, height, 60, scale)
-        {
-            tracing::warn!(error = %e, "could not restore the headless output mode");
-        }
-    }
-
     fn on_capture(&mut self, ev: Option<Incoming>) -> Result<ControlFlow<()>> {
         match ev {
             Some(Incoming::Frame(image)) => {
@@ -828,8 +796,20 @@ impl Session {
                     }
                     tracing::info!(width = size.0, height = size.1, "mirrored output resized");
                 }
-                if self.output.is_headless() && !self.matches_output(&image) {
-                    self.restore_headless_mode();
+                // A config reload drops the monitor rule behind a headless
+                // output's mode, so set it again. Hyprland applies it
+                // asynchronously; give it a second before the next try.
+                let now = Instant::now();
+                if self.output.is_headless()
+                    && !self.matches_output(&image)
+                    && now >= self.next_mode_set_at
+                {
+                    self.next_mode_set_at = now + Duration::from_secs(1);
+                    let out = &self.output;
+                    tracing::info!(out.width, out.height, "setting the headless mode again");
+                    self.instance
+                        .set_monitor_mode(&out.name, out.width, out.height, 60, out.scale)
+                        .ok();
                 }
                 self.pending = Some(image);
                 self.capture_asked = false;

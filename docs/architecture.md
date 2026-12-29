@@ -276,13 +276,14 @@ Every crate with `unsafe` documents the safety requirements at each block.
   still fails, since the paste is truncated.
 
 - **Remote apps.** `gliff-server --app COMMAND` is a headless session
-  around one app. Before streaming, the server pins a workspace named
-  `gliff-app-<pid>` to its headless output with no gaps, border or
-  rounding (`Instance::bare_workspace_on`) and starts the command onto it
-  through the compositor's shell (`exec_on_workspace`) with a
-  `fullscreen` and an `opaque` rule, so the app's first window covers the
-  screen and the bar the remote's shell starts on every output, even with
-  a translucent background, and its popups render inside it. Every 500 ms
+  around one app. Before creating the `gliff-app-N` output, the server
+  sets a workspace of the same name as its default with no gaps, border
+  or rounding (`Instance::bare_workspace_on`). Once the workspace is
+  active on that output and empty, the compositor starts the command
+  there with the `silent` workspace rule (`exec_on_workspace`). The
+  `fullscreen` and `opaque` rules let the first window cover the entire
+  screen, including the desktop bar. Gliff leaves host focus and the
+  pointer alone until the app has a window and the client sends input. Every 500 ms
   it lists the windows on that workspace: a title change goes to the
   client as `AppTitle`, and once a window has existed and none is left
   (or none opened within 30 s) it sends `AppClosed`, stops encoding, lets

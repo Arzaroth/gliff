@@ -157,7 +157,7 @@ impl Instance {
         self.request_json("clients")
     }
 
-    /// Pin the named workspace `workspace` to `monitor` with no gaps,
+    /// Make `workspace` the default workspace on `monitor` with no gaps,
     /// border or rounding, so its one window fills the monitor. A legacy
     /// config takes the `workspace` keyword; a Lua config takes
     /// `hl.workspace_rule` through `eval`.

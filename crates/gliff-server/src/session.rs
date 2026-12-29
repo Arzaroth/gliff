@@ -1731,7 +1731,6 @@ impl SessionOutput {
         self.headless.is_some()
     }
 
-    /// The logical extent Hyprland exposes to clients and the virtual pointer.
     fn center_pointer(&self) -> InputCmd {
         let InputCmd::SetExtent { width, height } = self.logical_extent() else {
             unreachable!()
@@ -1742,6 +1741,7 @@ impl SessionOutput {
         }
     }
 
+    /// The logical extent Hyprland exposes to clients and the virtual pointer.
     fn logical_extent(&self) -> InputCmd {
         let s = self.scale.max(0.5);
         InputCmd::SetExtent {
@@ -1934,11 +1934,11 @@ fn setup_output_with_locks(
     Ok(output)
 }
 
-/// The lowest `gliff-N` no screen uses and no other session holds. A session
+/// The lowest free `gliff-N` or `gliff-app-N` for this session type. A session
 /// started alone always gets the same name, so a monitor rule can name the
 /// output, and a desktop that remembers screens by name, such as Omarchy
 /// giving each one its own workspaces, sees the same screen come back rather
-/// than a new one each time. The lock on `<signature>-gliff-N.lock` holds the
+/// than a new one each time. The lock on `<signature>-<name>.lock` holds the
 /// name until the session ends, even one that crashes, so a session whose
 /// request times out can only ever find its own output.
 fn claim_output_name(
@@ -1993,8 +1993,7 @@ fn wait_for_output(
     }
 }
 
-/// Whether `name` is one of gliff's own headless outputs (`gliff-1`, or
-/// `gliff-<pid>` from earlier versions).
+/// Whether `name` is one of gliff's own headless outputs (`gliff-N` or `gliff-app-N`).
 fn is_gliff_headless(name: &str) -> bool {
     name.strip_prefix("gliff-app-")
         .or_else(|| name.strip_prefix("gliff-"))
@@ -2003,7 +2002,7 @@ fn is_gliff_headless(name: &str) -> bool {
 
 /// The screen the user is most likely looking at: the focused monitor, else
 /// the leftmost enabled one. Hyprland's internal `FALLBACK` placeholder
-/// (created when no real monitor is attached) and gliff's own `gliff-<n>`
+/// (created when no real monitor is attached) and gliff's own
 /// headless outputs are skipped so `--output auto` creates a dedicated
 /// headless output instead of mirroring a placeholder or another session's
 /// (or a stale reconnecting) private screen.

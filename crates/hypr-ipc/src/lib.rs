@@ -163,27 +163,18 @@ impl Instance {
     /// `hl.workspace_rule` through `eval`.
     pub fn bare_workspace_on(&self, workspace: &str, monitor: &str) -> Result<()> {
         let keyword = format!(
-            "keyword workspace name:{workspace}, monitor:{monitor}, gapsout:0, gapsin:0, border:false, rounding:false"
+            "keyword workspace name:{workspace}, monitor:{monitor}, default:true, gapsout:0, gapsin:0, border:false, rounding:false"
         );
         match self.dispatch(&keyword) {
             Err(Error::Command { response, .. })
                 if response.contains("non-legacy") || response == "unknown request" =>
             {
                 self.dispatch(&format!(
-                    "eval hl.workspace_rule({{ workspace = \"name:{workspace}\", monitor = \"{monitor}\", gaps_in = 0, gaps_out = 0, no_border = true, no_rounding = true }})"
+                    "eval hl.workspace_rule({{ workspace = \"name:{workspace}\", monitor = \"{monitor}\", default = true, gaps_in = 0, gaps_out = 0, no_border = true, no_rounding = true }})"
                 ))
             }
             other => other,
         }
-    }
-
-    /// Show the named workspace `workspace` on its monitor and focus it.
-    pub fn show_workspace(&self, workspace: &str) -> Result<()> {
-        self.dispatcher(
-            &format!("workspace name:{workspace}"),
-            &format!("hl.dsp.focus({{ workspace = \"name:{workspace}\" }})"),
-            || true,
-        )
     }
 
     /// Start `command` through the compositor's shell onto the named
@@ -191,11 +182,11 @@ impl Instance {
     /// fullscreen and opaque, hiding any bar on that monitor.
     pub fn exec_on_workspace(&self, workspace: &str, command: &str) -> Result<()> {
         match self.dispatch(&format!(
-            "dispatch exec [workspace name:{workspace}; fullscreen; opaque] {command}"
+            "dispatch exec [workspace name:{workspace} silent; fullscreen; opaque] {command}"
         )) {
             Err(Error::Command { response, .. }) if response.contains("lua") => {
                 self.dispatch(&format!(
-                    "eval hl.exec_cmd({}, {{ workspace = \"name:{workspace}\", fullscreen = true, opaque = true }})",
+                    "eval hl.exec_cmd({}, {{ workspace = \"name:{workspace} silent\", fullscreen = true, opaque = true }})",
                     lua_string(command)
                 ))
             }
@@ -358,6 +349,8 @@ pub struct Monitor {
     pub transform: i32,
     #[serde(default)]
     pub focused: bool,
+    #[serde(default)]
+    pub active_workspace: Option<WorkspaceRef>,
     #[serde(default)]
     pub disabled: bool,
     /// False while DPMS has the monitor off; Hyprland does not render it.
@@ -605,7 +598,7 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(
             commands,
-            ["keyword workspace name:gliff-app-7, monitor:gliff-7, gapsout:0, gapsin:0, border:false, rounding:false"]
+            ["keyword workspace name:gliff-app-7, monitor:gliff-7, default:true, gapsout:0, gapsin:0, border:false, rounding:false"]
         );
         let (result, commands) = against_socket(&[NON_LEGACY, "ok"], |i| {
             i.bare_workspace_on("gliff-app-7", "gliff-7")
@@ -613,7 +606,7 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(
             commands[1],
-            r#"eval hl.workspace_rule({ workspace = "name:gliff-app-7", monitor = "gliff-7", gaps_in = 0, gaps_out = 0, no_border = true, no_rounding = true })"#
+            r#"eval hl.workspace_rule({ workspace = "name:gliff-app-7", monitor = "gliff-7", default = true, gaps_in = 0, gaps_out = 0, no_border = true, no_rounding = true })"#
         );
     }
 
@@ -626,22 +619,8 @@ mod tests {
         assert_eq!(
             commands,
             [
-                r#"dispatch exec [workspace name:gliff-app-7; fullscreen; opaque] foot -T "a b""#,
-                r#"eval hl.exec_cmd("foot -T \"a b\"", { workspace = "name:gliff-app-7", fullscreen = true, opaque = true })"#,
-            ]
-        );
-    }
-
-    #[test]
-    fn a_workspace_is_shown_by_name() {
-        let (result, commands) =
-            against_socket(&[LUA_DISPATCH, "ok"], |i| i.show_workspace("gliff-app-7"));
-        assert!(result.is_ok());
-        assert_eq!(
-            commands,
-            [
-                "dispatch workspace name:gliff-app-7",
-                r#"dispatch hl.dsp.focus({ workspace = "name:gliff-app-7" })"#,
+                r#"dispatch exec [workspace name:gliff-app-7 silent; fullscreen; opaque] foot -T "a b""#,
+                r#"eval hl.exec_cmd("foot -T \"a b\"", { workspace = "name:gliff-app-7 silent", fullscreen = true, opaque = true })"#,
             ]
         );
     }

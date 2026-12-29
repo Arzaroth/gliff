@@ -1835,11 +1835,21 @@ fn setup_output_with_locks(
     // which is how a session with no signature picks its compositor.
     let locks = locks_dir()?;
     std::fs::create_dir_all(&locks).context("create the headless name locks' directory")?;
-    let (requested, claim) = claim_output_name(&locks, &instance.signature, "gliff", || {
+    let prefix = if cfg.app.is_some() {
+        "gliff-app"
+    } else {
+        "gliff"
+    };
+    let (requested, claim) = claim_output_name(&locks, &instance.signature, prefix, || {
         instance
             .monitors()
             .map(|mons| mons.into_iter().map(|m| m.name).collect())
     })?;
+    if cfg.app.is_some() {
+        instance
+            .bare_workspace_on(&requested, &requested)
+            .context("set the private screen's default workspace")?;
+    }
     let (wait, timed_out) = match instance.create_headless_output(&requested) {
         Ok(()) => (Duration::from_secs(1), None),
         Err(e) if creation_may_complete(&e) => {
@@ -1961,7 +1971,8 @@ fn wait_for_output(
 /// Whether `name` is one of gliff's own headless outputs (`gliff-1`, or
 /// `gliff-<pid>` from earlier versions).
 fn is_gliff_headless(name: &str) -> bool {
-    name.strip_prefix("gliff-")
+    name.strip_prefix("gliff-app-")
+        .or_else(|| name.strip_prefix("gliff-"))
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -2318,6 +2329,7 @@ mod tests {
             scale: 1.0,
             transform: 0,
             focused,
+            active_workspace: None,
             disabled,
             dpms_status: true,
         }

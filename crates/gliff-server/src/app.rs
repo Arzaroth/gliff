@@ -47,7 +47,18 @@ impl App {
         output: &str,
         command: &str,
     ) -> Result<(Self, tokio::sync::mpsc::UnboundedReceiver<Poll>)> {
-        let workspace = format!("gliff-app-{}", std::process::id());
+        let workspace = output.to_owned();
+        anyhow::ensure!(
+            instance.monitors()?.iter().any(|m| m.name == output
+                && m.active_workspace
+                    .as_ref()
+                    .is_some_and(|w| w.name == workspace)),
+            "app workspace is not visible on the private screen"
+        );
+        anyhow::ensure!(
+            on_workspace(instance.clients()?, &workspace).is_empty(),
+            "app workspace is already occupied"
+        );
         let (polls, polled) = tokio::sync::mpsc::unbounded_channel();
         let (stop, stopped) = std::sync::mpsc::channel();
         let mut watch = Watch {
@@ -82,14 +93,6 @@ impl App {
             watcher: Some(watcher),
             launched: false,
         };
-        instance
-            .bare_workspace_on(&app.workspace, output)
-            .context("pin the app's workspace to the private screen")?;
-        // Hyprland does not switch to the workspace of a window that opens
-        // without the focus, as one that asked for activation early does.
-        instance
-            .show_workspace(&app.workspace)
-            .context("show the app's workspace")?;
         instance
             .exec_on_workspace(&app.workspace, command)
             .context("start the app")?;
@@ -129,7 +132,9 @@ impl Drop for App {
         drop(self.stop.take());
         let watch = self.watcher.take().and_then(|w| w.join().ok());
         let (started, mut opened) = watch.map_or((Instant::now(), true), |w| (w.started, w.opened));
-        opened |= !self.launched;
+        if !self.launched {
+            return;
+        }
         if !opened {
             tracing::info!("waiting for the app's first window to close it");
         }

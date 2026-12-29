@@ -29,6 +29,14 @@ pub struct App {
     stop: Option<std::sync::mpsc::Sender<()>>,
     watcher: Option<std::thread::JoinHandle<Watch>>,
     launched: bool,
+    pub input: AppInput,
+}
+
+#[derive(PartialEq)]
+pub enum AppInput {
+    Waiting,
+    Ready,
+    Active,
 }
 
 struct Watch {
@@ -92,6 +100,7 @@ impl App {
             stop: Some(stop),
             watcher: Some(watcher),
             launched: false,
+            input: AppInput::Waiting,
         };
         instance
             .exec_on_workspace(&app.workspace, command)
@@ -118,8 +127,8 @@ impl Watch {
             }
             return None;
         };
-        self.opened = true;
-        if first.title != self.title {
+        if !self.opened || first.title != self.title {
+            self.opened = true;
             self.title = first.title.clone();
             return Some(Poll::Title(self.title.clone()));
         }

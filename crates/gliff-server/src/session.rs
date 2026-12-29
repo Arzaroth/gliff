@@ -223,18 +223,10 @@ where
     )
     .await?;
     input.send(output.logical_extent()).ok();
-    if output.is_headless() {
+    if output.is_headless() && cfg.app.is_none() {
         // Focus follows the pointer, so put it on the new screen right away:
         // otherwise the first launched window lands on the remote's own screen.
-        let InputCmd::SetExtent { width, height } = output.logical_extent() else {
-            unreachable!()
-        };
-        input
-            .send(InputCmd::Motion {
-                x: width as f64 / 2.0,
-                y: height as f64 / 2.0,
-            })
-            .ok();
+        input.send(output.center_pointer()).ok();
     }
 
     let (clip_ev_tx, mut clip_ev_rx) = mpsc::unbounded_channel::<ClipboardEvent>();
@@ -355,8 +347,15 @@ where
             ev = cap_rx.recv() => session.on_capture(ev)?,
             poll = next_app_poll(&mut app_polls) => {
                 match poll {
-                    Some(crate::app::Poll::Title(title)) if app_supported => {
-                        session.writer.send(ServerMsg::AppTitle { title }, Vec::new());
+                    Some(crate::app::Poll::Title(title)) => {
+                        if let Some(app) = &mut session.app {
+                            if app.input == crate::app::AppInput::Waiting {
+                                app.input = crate::app::AppInput::Ready;
+                            }
+                        }
+                        if app_supported {
+                            session.writer.send(ServerMsg::AppTitle { title }, Vec::new());
+                        }
                         ControlFlow::Continue(())
                     }
                     Some(crate::app::Poll::Closed) => {
@@ -369,7 +368,6 @@ where
                         }
                         ControlFlow::Break(())
                     }
-                    Some(crate::app::Poll::Title(_)) => ControlFlow::Continue(()),
                     None => {
                         app_polls = None;
                         ControlFlow::Continue(())
@@ -689,13 +687,13 @@ impl Session {
                     self.next_refine_at = Instant::now();
                 }
             }
-            ClientMsg::Key { keycode, pressed } => self.inject(InputCmd::Key {
+            ClientMsg::Key { keycode, pressed } => self.user_input(InputCmd::Key {
                 code: keycode,
                 pressed,
             }),
-            ClientMsg::PointerMotion { x, y } => self.inject(InputCmd::Motion { x, y }),
+            ClientMsg::PointerMotion { x, y } => self.user_input(InputCmd::Motion { x, y }),
             ClientMsg::PointerButton { button, pressed } => {
-                self.inject(InputCmd::Button { button, pressed })
+                self.user_input(InputCmd::Button { button, pressed })
             }
             ClientMsg::PointerAxis {
                 axis,
@@ -707,7 +705,7 @@ impl Session {
                     gliff_proto::Axis::Vertical => InAxis::Vertical,
                     gliff_proto::Axis::Horizontal => InAxis::Horizontal,
                 };
-                self.inject(InputCmd::Axis {
+                self.user_input(InputCmd::Axis {
                     axis,
                     value,
                     discrete,
@@ -748,6 +746,23 @@ impl Session {
             ClientMsg::Hello { .. } => anyhow::bail!("unexpected second Hello"),
         }
         Ok(ControlFlow::Continue(()))
+    }
+
+    fn user_input(&mut self, cmd: InputCmd) {
+        use crate::app::AppInput;
+        if let Some(app) = &mut self.app {
+            match app.input {
+                AppInput::Waiting => return,
+                AppInput::Ready => {
+                    app.input = AppInput::Active;
+                    if !matches!(cmd, InputCmd::Motion { .. }) {
+                        self.inject(self.output.center_pointer());
+                    }
+                }
+                AppInput::Active => {}
+            }
+        }
+        self.inject(cmd);
     }
 
     /// Forward an input event; a dead input thread ends the session elsewhere.
@@ -1717,6 +1732,16 @@ impl SessionOutput {
     }
 
     /// The logical extent Hyprland exposes to clients and the virtual pointer.
+    fn center_pointer(&self) -> InputCmd {
+        let InputCmd::SetExtent { width, height } = self.logical_extent() else {
+            unreachable!()
+        };
+        InputCmd::Motion {
+            x: width as f64 / 2.0,
+            y: height as f64 / 2.0,
+        }
+    }
+
     fn logical_extent(&self) -> InputCmd {
         let s = self.scale.max(0.5);
         InputCmd::SetExtent {

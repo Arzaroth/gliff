@@ -2369,6 +2369,8 @@ mod tests {
         assert!(main_monitor(&[monitor("eDP-1", 0, true, true)]).is_none());
         assert!(main_monitor(&[monitor("FALLBACK", 0, true, false)]).is_none());
         assert!(main_monitor(&[monitor("gliff-1", 0, true, false)]).is_none());
+        assert!(main_monitor(&[monitor("gliff-app-1", 0, true, false)]).is_none());
+        assert!(!is_gliff_headless("gliff-app-x"));
         assert!(main_monitor(&[
             monitor("FALLBACK", 0, false, false),
             monitor("gliff-1", 0, true, false),

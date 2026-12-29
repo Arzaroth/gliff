@@ -1835,7 +1835,7 @@ fn setup_output_with_locks(
     // which is how a session with no signature picks its compositor.
     let locks = locks_dir()?;
     std::fs::create_dir_all(&locks).context("create the headless name locks' directory")?;
-    let (requested, claim) = claim_output_name(&locks, &instance.signature, || {
+    let (requested, claim) = claim_output_name(&locks, &instance.signature, "gliff", || {
         instance
             .monitors()
             .map(|mons| mons.into_iter().map(|m| m.name).collect())
@@ -1909,10 +1909,11 @@ fn setup_output_with_locks(
 fn claim_output_name(
     dir: &Path,
     signature: &str,
+    prefix: &str,
     mut monitors: impl FnMut() -> hypr_ipc::Result<Vec<String>>,
 ) -> Result<(String, std::fs::File)> {
     for n in 1..=256 {
-        let name = format!("gliff-{n}");
+        let name = format!("{prefix}-{n}");
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -2181,18 +2182,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gliff-claim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let none = || Ok(Vec::new());
-        let (first, held) = claim_output_name(&dir, "sig", || Ok(vec!["eDP-1".into()])).unwrap();
+        let (first, held) =
+            claim_output_name(&dir, "sig", "gliff", || Ok(vec!["eDP-1".into()])).unwrap();
         assert_eq!(first, "gliff-1");
         // Held by a session whose output is not up yet.
-        let (second, _second) = claim_output_name(&dir, "sig", none).unwrap();
+        let (second, _second) = claim_output_name(&dir, "sig", "gliff", none).unwrap();
         assert_eq!(second, "gliff-2");
         // Left behind by a session that crashed: in use, though no one holds it.
         drop(held);
         let (third, _third) =
-            claim_output_name(&dir, "sig", || Ok(vec!["gliff-1".into()])).unwrap();
+            claim_output_name(&dir, "sig", "gliff", || Ok(vec!["gliff-1".into()])).unwrap();
         assert_eq!(third, "gliff-3");
         // Free again once both its output and its session are gone.
-        assert_eq!(claim_output_name(&dir, "sig", none).unwrap().0, "gliff-1");
+        assert_eq!(
+            claim_output_name(&dir, "sig", "gliff", none).unwrap().0,
+            "gliff-1"
+        );
         for n in 1..=3 {
             std::fs::remove_file(dir.join(format!("sig-gliff-{n}.lock"))).unwrap();
         }

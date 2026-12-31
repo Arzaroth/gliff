@@ -182,6 +182,7 @@ impl Encoder {
     }
 
     pub fn new(gpu: &Arc<Gpu>, settings: EncoderSettings, dual: bool) -> Result<Self> {
+        check_even_size(settings.width, settings.height)?;
         let main = Stream::new(gpu, &settings, 0)?;
         let aux = if dual {
             Some(Stream::new(gpu, &settings, 1)?)
@@ -596,12 +597,15 @@ impl Decoder {
         // The decoders run through VA-API, which knows nothing of Vulkan's
         // semaphores: wait for their surfaces before the recombine reads them.
         self.main.wait(main_idx)?;
-        if let (Some(dec), Some(i)) = (&self.aux, aux_idx) {
+        if let (Some(dec), Some(i)) = (&mut self.aux, aux_idx) {
             dec.wait(i)?;
         }
         let t_wait = t0.elapsed() - t_main - t_aux;
-        let main_img = &self.main.images[main_idx];
-        let aux_img = self.aux.as_ref().zip(aux_idx).map(|(d, i)| &d.images[i]);
+        let main_img = self.main.image(main_idx)?;
+        let aux_img = match (&self.aux, aux_idx) {
+            (Some(d), Some(i)) => Some(d.image(i)?),
+            _ => None,
+        };
         let (dst, _) = &self.outputs[idx];
         let (recombine, w, h, zoom) = (&self.recombine, self.width, self.height, self.zoom);
         // The shader fetches the whole stream size from both pictures, aux
@@ -641,17 +645,20 @@ impl Decoder {
 struct DecodeStream {
     gpu: Arc<Gpu>,
     dec: H264Decoder,
-    images: Vec<Image>,
+    images: Vec<Option<Image>>,
     generation: u64,
+    reexport_each_frame: bool,
 }
 
 impl DecodeStream {
     fn new(gpu: &Arc<Gpu>, width: u32, height: u32) -> Result<Self> {
+        let reexport_each_frame = gpu.va.vendor.contains("V4L2 stateful");
         Ok(Self {
             gpu: gpu.clone(),
             dec: H264Decoder::new(&gpu.va, &gpu.va_caps, width, height)?,
             images: Vec::new(),
             generation: 0,
+            reexport_each_frame,
         })
     }
 
@@ -659,35 +666,72 @@ impl DecodeStream {
     fn decode(&mut self, access_unit: &[u8]) -> Result<Option<usize>> {
         let idx = self.dec.decode(access_unit)?;
         if self.dec.generation() != self.generation {
-            self.images = self
-                .dec
-                .surfaces()
-                .iter()
-                .map(|s| {
-                    let desc = s.export()?;
-                    match Image::import_nv12_planes(&self.gpu, &desc) {
-                        Ok(img) => Ok(img),
-                        Err(e) => {
-                            if desc.objects.len() == 2 && desc.planes.len() == 2 {
-                                tracing::warn!(error = %e, "separate-plane import failed; trying the combined NV12 import");
-                            }
-                            Image::import_nv12(&self.gpu, &desc, false)
-                        }
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
+            self.images = (0..self.dec.surfaces().len()).map(|_| None).collect();
             self.generation = self.dec.generation();
         }
         Ok(idx)
     }
 
-    fn wait(&self, idx: usize) -> Result<()> {
-        Ok(self.dec.surfaces()[idx].sync()?)
+    fn wait(&mut self, idx: usize) -> Result<()> {
+        let surface = &self.dec.surfaces()[idx];
+        surface.sync()?;
+        // Stateful V4L2 M2M decoders (such as Qualcomm Iris) bind a fresh
+        // CAPTURE buffer to the surface on each decode, so the exported
+        // dmabuf cannot be cached across frames.
+        if self.reexport_each_frame || self.images[idx].is_none() {
+            self.images[idx] = Some(import_decoded(&self.gpu, &surface.export()?)?);
+        }
+        Ok(())
+    }
+
+    fn image(&self, idx: usize) -> Result<&Image> {
+        self.images
+            .get(idx)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| Error::Unsupported("decoded surface has no imported image".into()))
     }
 
     fn last_image(&self) -> Option<&Image> {
-        self.dec.last_output().and_then(|i| self.images.get(i))
+        self.dec
+            .last_output()
+            .and_then(|i| self.images.get(i))
+            .and_then(Option::as_ref)
     }
+}
+
+/// H.264 crops 4:2:0 pictures in two-pixel steps, so an odd side would be
+/// encoded one pixel larger than asked. Refuse it, as the CPU tier does.
+fn check_even_size(width: u32, height: u32) -> Result<()> {
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(Error::Unsupported(format!(
+            "{width}x{height} is not an even, non-zero size"
+        )));
+    }
+    Ok(())
+}
+
+/// Import a decoder surface as each plane's own image, or else as one NV12
+/// image.
+fn import_decoded(gpu: &Arc<Gpu>, desc: &gliff_va::PrimeDescriptor) -> Result<Image> {
+    Image::import_nv12_planes(gpu, desc).or_else(|e| {
+        if desc.objects.len() == 2 && desc.planes.len() == 2 {
+            tracing::warn!(error = %e, "separate-plane import failed; trying the combined NV12 import");
+        }
+        Image::import_nv12(gpu, desc, false)
+    })
+}
+
+/// Import a decoder surface the way `Decoder` does, and return its modifier.
+/// A VA-API decoder on one GPU can hand over surfaces that Vulkan on another
+/// cannot import, so every decode fails.
+///
+/// # Errors
+/// When VA-API cannot create or export the surface, or Vulkan cannot import it.
+pub fn decode_import_supported(gpu: &Arc<Gpu>) -> Result<u64> {
+    let surface = gliff_va::Surface::new_nv12(&gpu.va, 640, 368, gliff_va::UsageHint::Decoder)?;
+    let desc = surface.export()?;
+    import_decoded(gpu, &desc)?;
+    Ok(desc.modifier)
 }
 
 /// A decoded picture of `extent` must hold every pixel of the `stream` size
@@ -903,6 +947,15 @@ mod tests {
         let recovered = keyframe(&mut full, 640, 480).main;
         let pixels = decoder.decode_to_bgra(&recovered, &[]).unwrap();
         assert_eq!(pixels.map(|p| p.len()), Some(640 * 480 * 4));
+    }
+
+    #[test]
+    fn the_encoder_takes_only_even_sizes() {
+        assert!(check_even_size(1058, 596).is_ok());
+        assert!(check_even_size(2, 2).is_ok());
+        for (w, h) in [(1058, 595), (1059, 596), (0, 360), (640, 0)] {
+            assert!(check_even_size(w, h).is_err(), "{w}x{h}");
+        }
     }
 
     #[test]

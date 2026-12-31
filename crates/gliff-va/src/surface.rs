@@ -20,6 +20,7 @@ pub struct Surface {
     pub id: va::VASurfaceID,
     pub width: u32,
     pub height: u32,
+    hint: UsageHint,
 }
 
 /// One plane of an exported surface: which object it lives in and where.
@@ -52,13 +53,13 @@ impl Surface {
         height: u32,
         hint: UsageHint,
     ) -> Result<Self> {
-        let hint = match hint {
+        let va_hint = match hint {
             UsageHint::Encoder => va::VA_SURFACE_ATTRIB_USAGE_HINT_ENCODER,
             UsageHint::Decoder => va::VA_SURFACE_ATTRIB_USAGE_HINT_DECODER,
         };
         let mut attribs = [
             int_attrib(va::VASurfaceAttribPixelFormat, va::VA_FOURCC_NV12 as i32),
-            int_attrib(va::VASurfaceAttribUsageHint, hint as i32),
+            int_attrib(va::VASurfaceAttribUsageHint, va_hint as i32),
         ];
         let mut id: va::VASurfaceID = va::VA_INVALID_SURFACE;
         // SAFETY: one surface id is written; the attribute array is sized by
@@ -83,11 +84,12 @@ impl Surface {
             id,
             width,
             height,
+            hint,
         })
     }
 
-    /// Export the surface as a dmabuf, one layer per plane, for another API
-    /// to read and write.
+    /// Export the surface as a dmabuf, one layer per plane. Decoder surfaces
+    /// are exported read-only; encoder surfaces are exported read-write.
     pub fn export(&self) -> Result<PrimeDescriptor> {
         let mut desc = va::VADRMPRIMESurfaceDescriptor {
             fourcc: 0,
@@ -108,6 +110,10 @@ impl Surface {
                 pitch: [0; 4],
             }; 4],
         };
+        let access = match self.hint {
+            UsageHint::Encoder => va::VA_EXPORT_SURFACE_READ_WRITE,
+            UsageHint::Decoder => va::VA_EXPORT_SURFACE_READ_ONLY,
+        };
         // SAFETY: the descriptor is a plain struct libva fills in; the fds it
         // returns are owned by the caller and wrapped as OwnedFd below.
         unsafe {
@@ -116,7 +122,7 @@ impl Surface {
                     self.display.raw(),
                     self.id,
                     va::VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-                    va::VA_EXPORT_SURFACE_SEPARATE_LAYERS | va::VA_EXPORT_SURFACE_READ_WRITE,
+                    va::VA_EXPORT_SURFACE_SEPARATE_LAYERS | access,
                     (&mut desc as *mut va::VADRMPRIMESurfaceDescriptor).cast(),
                 ),
                 "vaExportSurfaceHandle",
@@ -175,22 +181,32 @@ impl Surface {
     /// Copy the pixels out through the driver: Y plane then packed UV, each
     /// tightly packed at the surface size.
     pub fn read_nv12(&self) -> Result<(Vec<u8>, Vec<u8>)> {
-        let mut image = self.new_image()?;
-        // SAFETY: the image was created for this surface size; the mapped
-        // pointer is only read while mapped.
+        // iHD's vaGetImage misplaces the chroma plane by 16 rows at some heights
+        // on Panther Lake; its derived image agrees with the export and the encoder.
+        let mut image = if self.display.vendor.contains("iHD") {
+            self.derive_image()?
+        } else {
+            let image = self.new_image()?;
+            // SAFETY: the image was created for this surface size.
+            unsafe {
+                check(
+                    va::vaGetImage(
+                        self.display.raw(),
+                        self.id,
+                        0,
+                        0,
+                        self.width,
+                        self.height,
+                        image.id.image_id,
+                    ),
+                    "vaGetImage",
+                )?;
+            }
+            image
+        };
+        // SAFETY: the image covers this surface size; the mapped pointer is
+        // only read while mapped.
         let planes = unsafe {
-            check(
-                va::vaGetImage(
-                    self.display.raw(),
-                    self.id,
-                    0,
-                    0,
-                    self.width,
-                    self.height,
-                    image.id.image_id,
-                ),
-                "vaGetImage",
-            )?;
             let mapped = image.map()?;
             let copy = |plane: usize, rows: u32, row_bytes: usize| {
                 let mut out = Vec::with_capacity(rows as usize * row_bytes);
@@ -253,6 +269,25 @@ impl Surface {
                 "vaPutImage",
             )
         }
+    }
+
+    /// The driver's own view of the surface memory (`vaDeriveImage`).
+    fn derive_image(&self) -> Result<VaImage> {
+        // SAFETY: a plain C struct for which all zeroes is valid, filled in
+        // by vaDeriveImage.
+        let mut id: va::VAImage = unsafe { std::mem::zeroed() };
+        // SAFETY: valid display and surface; plain out-parameter.
+        unsafe {
+            check(
+                va::vaDeriveImage(self.display.raw(), self.id, &mut id),
+                "vaDeriveImage",
+            )?;
+        }
+        Ok(VaImage {
+            display: self.display.clone(),
+            id,
+            mapped: false,
+        })
     }
 
     fn new_image(&self) -> Result<VaImage> {
@@ -323,7 +358,7 @@ fn int_attrib(type_: va::VASurfaceAttribType, value: i32) -> va::VASurfaceAttrib
     }
 }
 
-/// A host-visible copy of a surface's pixels (`vaCreateImage`).
+/// A host-visible view of a surface's pixels (`vaCreateImage` or `vaDeriveImage`).
 struct VaImage {
     display: Arc<Display>,
     id: va::VAImage,
@@ -335,7 +370,7 @@ impl VaImage {
     /// The pointer is valid until `unmap` or drop.
     unsafe fn map(&mut self) -> Result<*mut u8> {
         let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: valid buffer id from vaCreateImage.
+        // SAFETY: valid buffer id from vaCreateImage or vaDeriveImage.
         unsafe {
             check(
                 va::vaMapBuffer(self.display.raw(), self.id.buf, &mut ptr),
@@ -360,7 +395,7 @@ impl VaImage {
 impl Drop for VaImage {
     fn drop(&mut self) {
         self.unmap();
-        // SAFETY: the image came from vaCreateImage on this display.
+        // SAFETY: the image came from vaCreateImage or vaDeriveImage on this display.
         unsafe {
             va::vaDestroyImage(self.display.raw(), self.id.image_id);
         }

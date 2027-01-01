@@ -834,6 +834,13 @@ mod tests {
                 "820682182a1903e8",
             ),
             (ClientMsg::RequestKeyframe, "820780"),
+            (
+                ClientMsg::Locks {
+                    caps: false,
+                    num: true,
+                },
+                "821182f4f5",
+            ),
             (ClientMsg::Audio { enabled: true }, "821281f5"),
             (
                 ClientMsg::MicStart {
@@ -853,7 +860,9 @@ mod tests {
             (ClientMsg::MicStop, "821580"),
         ];
         for (msg, bytes) in client {
-            assert_eq!(hex(&minicbor::to_vec(&msg).unwrap()), bytes, "{msg:?}");
+            let encoded = minicbor::to_vec(&msg).unwrap();
+            assert_eq!(hex(&encoded), bytes, "{msg:?}");
+            assert_eq!(minicbor::decode::<ClientMsg>(&encoded).unwrap(), msg);
         }
         let server = [
             (
